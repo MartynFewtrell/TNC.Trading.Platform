@@ -58,11 +58,17 @@ internal sealed class MarketCategoriesPagePresenter(PlatformApiClient platformAp
     public async Task SetInterestAsync(
         string categoryCode,
         bool interested,
+        Guid? displayedEnvironmentId,
+        long? displayedRevision,
         CancellationToken cancellationToken)
     {
         var state = State;
         if (SavingInterestCategoryCode is not null
-            || state?.InterestRevision is not { } expectedRevision)
+            || state?.AppliedEnvironmentId is not { } expectedEnvironmentId
+            || expectedEnvironmentId == Guid.Empty
+            || expectedEnvironmentId != displayedEnvironmentId
+            || state.InterestRevision is not { } expectedRevision
+            || expectedRevision != displayedRevision)
         {
             return;
         }
@@ -83,7 +89,9 @@ internal sealed class MarketCategoriesPagePresenter(PlatformApiClient platformAp
                 categoryCode,
                 interested,
                 expectedRevision,
+                expectedEnvironmentId,
                 cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             State = state with
             {
                 InterestRevision = revision,
@@ -100,7 +108,7 @@ internal sealed class MarketCategoriesPagePresenter(PlatformApiClient platformAp
         }
         catch (PlatformApiException exception) when (exception.StatusCode == System.Net.HttpStatusCode.Conflict)
         {
-            InterestError = "Interest changed elsewhere. Reload the categories before saving another change.";
+            InterestError = "Interest changed elsewhere or the applied environment changed. Reload the categories before saving another change.";
         }
         catch (Exception exception) when (exception is HttpRequestException or PlatformApiException or PlatformScopeChallengeRequiredException or InvalidOperationException)
         {

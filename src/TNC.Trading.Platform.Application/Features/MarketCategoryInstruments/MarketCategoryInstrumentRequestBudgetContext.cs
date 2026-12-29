@@ -11,4 +11,10 @@ internal sealed record MarketCategoryInstrumentRequestBudgetContext(
     long ScheduleRevision = 0,
     int EffectiveUpdatesPerDay = 1,
     string? AppliedEndpointProfile = null,
-    bool IsManualOperation = false);
+    bool IsManualOperation = false,
+    MarketCategoryInstrumentRequestClaim? RequestClaim = null,
+    string? CategoryCode = null,
+    long? CategorySnapshotRevision = null,
+    int? CategoryAttempt = null,
+    Guid? BrokerEnvironmentId = null,
+    DateTimeOffset? CallDeadlineUtc = null);

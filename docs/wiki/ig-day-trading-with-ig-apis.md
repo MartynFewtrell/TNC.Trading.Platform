@@ -115,19 +115,37 @@ currently listed categories and environment-scoped Operator interest. A
 category refresh remains available to Operators, but the API requires an
 active trading schedule, request allowance, and cycle serialization before
 provider access and again before publication. Category pages and interest
-updates use SQL only. Interest changes affect a later scheduled slot and
-never trigger an IG call by themselves.
+updates use SQL only and never call IG themselves.
 
-For each selected category, Infrastructure creates an IG v2 session and
+The same worker also processes a durable SQL request queue for one-off
+collection of a single category. A request is queued when interest is newly
+selected, when an Operator or Administrator opens a never-collected category
+(preview), when an Operator or Administrator retries an eligible failure, or
+by reconciliation for a selected category with no snapshot. Queued requests
+use the same provider calls, trading window, and shared allowance as
+scheduled collection. A preview spends allowance but does not select interest
+or join scheduled refreshes. Runs are recorded as `Scheduled` or `OnDemand`.
+
+For each scheduled or queued category, Infrastructure creates an IG v2 session and
 requests the [IG Labs category instruments resource v1](https://labs.ig.com/reference/categories-category-id-instruments.html)
 with `pageNumber` starting at zero and a provider page size of 150. Pages are
 fetched sequentially. The implementation validates page number/size, stable
 totals, expected page counts, unique nonblank EPICs and names, field lengths,
-numeric/expiry ranges, and the complete final row count. The bounded limits
-are 100 pages and 15,000 instruments per category/run. Empty-by-default,
-malformed, incomplete, inconsistent, or over-cap results do not replace the
-last-good SQL snapshot. A resource-page `401` permits one new session and one
-replay of the failed page; other failures are classified without blind retry.
+numeric/expiry ranges, and the complete final row count. There is no fixed
+page or instrument cap; the shared allowance is the effective limit. Before
+discovery the collector needs room for a session and the first page. After
+the first page it compares a fresh session plus every page with full-day
+capacity and the pages still needed with today's remaining allowance. A
+queued request fails terminally (`AllowanceTooSmall`) if the category can
+never fit, and waits for the next trading day if only today's remainder is
+too small. A
+queued attempt that cannot finish within a full trading window fails as
+`FullWindowExceeded`. Empty-by-default, malformed, incomplete, or
+inconsistent results do not replace the last-good SQL snapshot. A
+resource-page `401` permits one new session and one replay of the failed
+page; that replay is charged. IG timeouts, unavailability, and rate limiting
+of a queued request receive at most two delayed retries (2 then 5 seconds);
+other failures are classified without blind retry.
 
 The shared durable environment/day allowance counts category, session, and
 instrument HTTP requests, including bounded retries. Frequency is not an HTTP
@@ -135,7 +153,8 @@ quota. `InstrumentUpdatesPerDay` defaults to one and supports one through
 four; a larger value requires an operator-provided allowance and measured
 capacity. Zero or missing allowance pauses collection. Schedule closure,
 quota exhaustion, restart, or an unsupported applied environment never
-causes after-hours catch-up or an unbounded retry.
+causes after-hours catch-up or an unbounded retry; queued requests wait in
+`WaitingForWindow` or `WaitingForAllowance` with a next eligible time.
 
 Viewer catalogue/status reads and instrument pages are SQL-only. Instrument
 pages use opaque protected cursors bound to the applied environment, exact

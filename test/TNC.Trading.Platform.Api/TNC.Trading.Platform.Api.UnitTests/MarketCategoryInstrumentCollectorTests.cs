@@ -22,6 +22,7 @@ public sealed class MarketCategoryInstrumentCollectorTests
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton(probe);
         services.AddScoped<IMarketCategoryInstrumentCycleCoordinator, ProbeCoordinator>();
+        services.AddScoped<IMarketCategoryInstrumentRequestProcessor, ProbeProcessor>();
         services.AddHostedService<MarketCategoryInstrumentCollector>();
 
         await using var provider = services.BuildServiceProvider(validateScopes: true);
@@ -38,6 +39,34 @@ public sealed class MarketCategoryInstrumentCollectorTests
         Assert.Equal(probe.ScopeIds.Count, probe.ScopeIds.Distinct().Count());
     }
 
+    [Fact]
+    public async Task StartAsync_ShouldProcessQueueInFreshScopes_WhileScheduledTickIsBusy()
+    {
+        var probe = new CollectorProbe();
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(TimeProvider.System);
+        services.AddSingleton(probe);
+        services.AddScoped<IMarketCategoryInstrumentRequestProcessor, ProbeProcessor>();
+        services.AddScoped<IMarketCategoryInstrumentCycleCoordinator, BlockingCoordinator>();
+        services.AddHostedService<MarketCategoryInstrumentCollector>();
+        await using var provider = services.BuildServiceProvider(validateScopes: true);
+        var collector = Assert.Single(provider.GetServices<IHostedService>());
+        await collector.StartAsync(CancellationToken.None);
+        try
+        {
+            await Task.WhenAll(probe.ScheduledStarted.Task, probe.SecondQueuedTick.Task).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            await collector.StopAsync(CancellationToken.None);
+        }
+
+        Assert.True(probe.QueuedScopeIds.Count >= 2);
+        Assert.Equal(probe.QueuedScopeIds.Count, probe.QueuedScopeIds.Distinct().Count());
+        Assert.Equal(probe.QueuedScopeIds, probe.DisposedQueuedScopeIds);
+    }
+
     private sealed class CollectorProbe
     {
         private int tickCount;
@@ -45,6 +74,10 @@ public sealed class MarketCategoryInstrumentCollectorTests
         public TaskCompletionSource SecondTick { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public List<Guid> ScopeIds { get; } = [];
         public List<Guid> DisposedScopeIds { get; } = [];
+        public List<Guid> QueuedScopeIds { get; } = [];
+        public List<Guid> DisposedQueuedScopeIds { get; } = [];
+        public TaskCompletionSource SecondQueuedTick { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ScheduledStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int TickCount => Volatile.Read(ref tickCount);
 
         public int RecordTick(Guid scopeId)
@@ -69,6 +102,37 @@ public sealed class MarketCategoryInstrumentCollectorTests
             {
                 DisposedScopeIds.Add(scopeId);
             }
+        }
+    }
+
+    private sealed class BlockingCoordinator(CollectorProbe probe) : IMarketCategoryInstrumentCycleCoordinator
+    {
+        public async Task<MarketCategoryInstrumentCycleResult> ExecuteDueCycleAsync(CancellationToken cancellationToken)
+        {
+            probe.ScheduledStarted.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            throw new InvalidOperationException("The scheduled probe must stop through cancellation.");
+        }
+    }
+
+    private sealed class ProbeProcessor(CollectorProbe probe) : IMarketCategoryInstrumentRequestProcessor, IAsyncDisposable
+    {
+        private readonly Guid scopeId = Guid.NewGuid();
+
+        public Task<DateTimeOffset> ProcessNextAsync(CancellationToken cancellationToken)
+        {
+            probe.QueuedScopeIds.Add(scopeId);
+            if (probe.QueuedScopeIds.Count == 2)
+            {
+                probe.SecondQueuedTick.TrySetResult();
+            }
+            return Task.FromResult(DateTimeOffset.UtcNow.AddMilliseconds(2));
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            probe.DisposedQueuedScopeIds.Add(scopeId);
+            return ValueTask.CompletedTask;
         }
     }
 

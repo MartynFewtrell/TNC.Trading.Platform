@@ -6,6 +6,8 @@ namespace TNC.Trading.Platform.Application.Features.MarketCategories;
 internal interface IMarketCategorySnapshotStore
 {
     Task<MarketCategorySnapshot?> GetAsync(CancellationToken cancellationToken);
+    Task<MarketCategorySnapshot?> GetAsync(Guid environmentId, CancellationToken cancellationToken) =>
+        GetAsync(cancellationToken);
     Task<MarketCategorySnapshot> ReplaceAsync(MarketCategorySnapshot snapshot, CancellationToken cancellationToken);
 
     Task<MarketCategorySnapshot> ReplaceScheduledAsync(

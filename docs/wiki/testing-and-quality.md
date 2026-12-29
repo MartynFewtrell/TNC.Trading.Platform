@@ -96,6 +96,36 @@ preserve saved data, configuration frequency/allowance submission, quota and
 pause presentation, SQL-only page navigation, empty/never-collected states,
 stale-snapshot reload, and snapshot-price disclaimers.
 
+Queued on-demand collection adds the following coverage:
+
+- `MarketCategoryInstrumentRequestSqlIntegrationTests` upgrades from the
+  prior migration with seeded run history, fences contending and restarted
+  claims across independent contexts, queues only newly selected interest
+  atomically at the expected revision and environment, rolls back on an
+  environment change, reconciles returning categories, and covers scheduled
+  and on-demand winner orders, claim expiry with a call in flight, waits that
+  do not consume transient retries, and oversized requests that stay
+  ineligible until the allowance fits.
+- Application retry-policy tests cover per-cause dispositions, bounded
+  transient retries, and full-window failure. Gateway tests cover
+  zero/unset/exhausted allowance, discovery fit, `401` replay before sizing,
+  and partial or invalid sequences.
+- A synthetic collection of 101 provider pages and 15,001 instruments passes
+  both the gateway (Demo- and Live-shaped controlled profiles) and SQL
+  publication, proving that the former 100-page and 15,000-instrument caps
+  are gone. These synthetic profiles do not establish real Live operation.
+- `MarketCategoryCollectionSyntheticIntegrationTests` uses the
+  synthetic-token API fixture with zero provider capacity to check Viewer
+  denial, Operator and Administrator preview/retry, stale-environment
+  rejection, and saved status. API unit and Web bUnit tests cover the
+  additive response fields, at most one preview POST on an authorized
+  never-collected open, GET-only Viewer and collected pages, progress and
+  alert messaging, explicit retry, bounded polling, and cancellation.
+- The scheduled [instrument slot reset script](../../infra/scripts/reset-instrument-collection-slot.sql)
+  is checked against a disposable `platformdb` in its own SQL instance, not
+  the randomized fixture database, to confirm it still refuses to replay a
+  slot after a successful collection and respects the shared allowance.
+
 The distributed/API-host integration fixtures and full suite are also run as
 part of delivery acceptance. Provider interactions remain controlled by test
 handlers; no production IG credentials or IG network are used. The Browser

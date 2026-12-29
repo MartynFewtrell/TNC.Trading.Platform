@@ -8,11 +8,14 @@ internal enum MarketCategoryInstrumentPageReadStatus
     CategoryNotFound,
     NeverCollected,
     StaleCursor,
-    AppliedEnvironmentUnavailable
+    AppliedEnvironmentUnavailable,
+    SnapshotUnavailable
 }
 
 internal sealed record GetMarketCategoryInstrumentPageResponse(
     MarketCategoryInstrumentPageReadStatus Status,
     BrokerEnvironmentKind? BrokerEnvironment,
     string CategoryCode,
-    MarketCategoryInstrumentSnapshotPage? Page);
+    MarketCategoryInstrumentSnapshotPage? Page,
+    Guid? AppliedEnvironmentId = null,
+    MarketCategoryInstrumentSavedStatus? Saved = null);

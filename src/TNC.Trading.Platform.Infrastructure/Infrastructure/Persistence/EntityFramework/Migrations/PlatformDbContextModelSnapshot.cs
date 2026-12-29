@@ -17,7 +17,7 @@ namespace TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Migrat
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.12")
+                .HasAnnotation("ProductVersion", "10.0.15")
                 .HasAnnotation("Relational:MaxIdentifierLength", 128);
 
             SqlServerModelBuilderExtensions.UseIdentityColumns(modelBuilder);
@@ -1245,6 +1245,92 @@ namespace TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Migrat
                         });
                 });
 
+            modelBuilder.Entity("TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities.MarketCategoryInstrumentCollectionRequestEntity", b =>
+                {
+                    b.Property<long>("RequestId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<long>("RequestId"));
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("int");
+
+                    b.Property<Guid>("BrokerEnvironmentId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset?>("CatalogueRemovedAtUtc")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("CategoryCode")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<int?>("DiscoveredPageCount")
+                        .HasColumnType("int");
+
+                    b.Property<DateTimeOffset>("EligibleAtUtc")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<DateTimeOffset?>("LeaseExpiresAtUtc")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<long>("LeaseFence")
+                        .HasColumnType("bigint");
+
+                    b.Property<Guid?>("LeaseOwner")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset>("RequestedAtUtc")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("RequestedBy")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<Guid?>("ResultCollectionId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("SafeReason")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<string>("Source")
+                        .IsRequired()
+                        .HasMaxLength(24)
+                        .HasColumnType("nvarchar(24)");
+
+                    b.Property<string>("State")
+                        .IsRequired()
+                        .HasMaxLength(24)
+                        .HasColumnType("nvarchar(24)");
+
+                    b.Property<int>("TransientFailureCount")
+                        .HasColumnType("int");
+
+                    b.HasKey("RequestId");
+
+                    b.HasIndex("BrokerEnvironmentId", "CategoryCode")
+                        .IsUnique()
+                        .HasFilter("[State] IN (N'Queued', N'Running', N'WaitingForWindow', N'WaitingForAllowance')");
+
+                    b.ToTable("MarketCategoryInstrumentCollectionRequests", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_MCInstrumentRequests_Counts", "[LeaseFence] >= 0 AND [AttemptCount] >= 0 AND [TransientFailureCount] BETWEEN 0 AND [AttemptCount] AND ([DiscoveredPageCount] IS NULL OR [DiscoveredPageCount] > 0)");
+
+                            t.HasCheckConstraint("CK_MCInstrumentRequests_Lease", "([State] = N'Running' AND [LeaseOwner] IS NOT NULL AND [LeaseExpiresAtUtc] IS NOT NULL) OR ([State] <> N'Running' AND [LeaseOwner] IS NULL AND [LeaseExpiresAtUtc] IS NULL)");
+
+                            t.HasCheckConstraint("CK_MCInstrumentRequests_Removal", "[CatalogueRemovedAtUtc] IS NULL OR [State] IN (N'Removed', N'Failed', N'Succeeded')");
+
+                            t.HasCheckConstraint("CK_MCInstrumentRequests_Result", "([State] = N'Succeeded' AND [ResultCollectionId] IS NOT NULL) OR ([State] <> N'Succeeded' AND [ResultCollectionId] IS NULL)");
+
+                            t.HasCheckConstraint("CK_MCInstrumentRequests_Source", "[Source] IN (N'Interest', N'Preview', N'Reconciliation', N'Retry')");
+
+                            t.HasCheckConstraint("CK_MCInstrumentRequests_State", "[State] IN (N'Queued', N'Running', N'WaitingForWindow', N'WaitingForAllowance', N'Failed', N'Succeeded', N'Removed')");
+                        });
+                });
+
             modelBuilder.Entity("TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities.MarketCategoryInstrumentCollectionRunEntity", b =>
                 {
                     b.Property<Guid>("CollectionId")
@@ -1260,6 +1346,9 @@ namespace TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Migrat
                         .HasColumnType("nvarchar(128)");
 
                     b.Property<long>("CategorySnapshotRevision")
+                        .HasColumnType("bigint");
+
+                    b.Property<long?>("CollectionRequestId")
                         .HasColumnType("bigint");
 
                     b.Property<int>("EffectiveUpdatesPerDay")
@@ -1308,7 +1397,20 @@ namespace TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Migrat
                     b.Property<DateOnly>("TradingDay")
                         .HasColumnType("date");
 
+                    b.Property<string>("TriggerSource")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(24)
+                        .HasColumnType("nvarchar(24)")
+                        .HasDefaultValue("Scheduled");
+
                     b.HasKey("CollectionId");
+
+                    b.HasIndex("CollectionRequestId")
+                        .IsUnique()
+                        .HasFilter("[IsComplete] = 1 AND [CollectionRequestId] IS NOT NULL");
+
+                    b.HasIndex("BrokerEnvironmentId", "CategoryCode", "CollectionRequestId");
 
                     b.HasIndex("BrokerEnvironmentId", "CategoryCode", "RetrievedAtUtc");
 
@@ -1316,7 +1418,7 @@ namespace TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Migrat
 
                     b.HasIndex("BrokerEnvironmentId", "CategoryCode", "TradingDay", "ScheduledSlot")
                         .IsUnique()
-                        .HasFilter("[IsComplete] = 1");
+                        .HasFilter("[IsComplete] = 1 AND [TriggerSource] = N'Scheduled'");
 
                     b.ToTable("MarketCategoryInstrumentCollectionRuns", null, t =>
                         {
@@ -1333,6 +1435,8 @@ namespace TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Migrat
                             t.HasCheckConstraint("CK_MarketCategoryInstrumentCollectionRuns_Slot", "[ScheduledSlot] BETWEEN 0 AND 3");
 
                             t.HasCheckConstraint("CK_MarketCategoryInstrumentCollectionRuns_SnapshotVersion", "[SnapshotVersion] > 0");
+
+                            t.HasCheckConstraint("CK_MarketCategoryInstrumentCollectionRuns_Trigger", "([TriggerSource] = N'Scheduled' AND [CollectionRequestId] IS NULL) OR ([TriggerSource] = N'OnDemand' AND [CollectionRequestId] IS NOT NULL)");
                         });
                 });
 
@@ -2080,6 +2184,15 @@ namespace TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Migrat
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities.MarketCategoryInstrumentCollectionRequestEntity", b =>
+                {
+                    b.HasOne("TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities.BrokerEnvironmentEntity", null)
+                        .WithMany()
+                        .HasForeignKey("BrokerEnvironmentId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities.MarketCategoryInstrumentCollectionRunEntity", b =>
                 {
                     b.HasOne("TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities.BrokerEnvironmentEntity", null)
@@ -2087,6 +2200,12 @@ namespace TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Migrat
                         .HasForeignKey("BrokerEnvironmentId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+
+                    b.HasOne("TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities.MarketCategoryInstrumentCollectionRequestEntity", null)
+                        .WithMany()
+                        .HasForeignKey("BrokerEnvironmentId", "CategoryCode", "CollectionRequestId")
+                        .HasPrincipalKey("BrokerEnvironmentId", "CategoryCode", "RequestId")
+                        .OnDelete(DeleteBehavior.Restrict);
                 });
 
             modelBuilder.Entity("TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities.MarketCategoryInstrumentEntity", b =>

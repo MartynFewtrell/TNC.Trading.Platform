@@ -6,6 +6,7 @@ namespace TNC.Trading.Platform.Application.UnitTests.Features.MarketCategoryInst
 
 public sealed class UpdateMarketCategoryInterestHandlerTests
 {
+    private static readonly Guid AppliedEnvironmentId = Guid.NewGuid();
     /// <summary>
     /// Trace: Market Category Instruments Work Item 5, step 2.
     /// Verifies: a stale environment-wide interest revision is returned as a conflict without attempting to write.
@@ -43,8 +44,23 @@ public sealed class UpdateMarketCategoryInterestHandlerTests
 
         Assert.Equal(UpdateMarketCategoryInterestStatus.Saved, response.Status);
         Assert.Equal(5, response.Revision);
+        Assert.Equal(AppliedEnvironmentId, writer.ExpectedEnvironmentId);
         var saved = Assert.Single(writer.SavedInterestSets);
         Assert.Equal([new("FX", true), new("Equities", true)], saved);
+    }
+
+    /// <summary>WI1: a page from a different environment cannot save Interest even when its category and revision match.</summary>
+    [Fact]
+    public async Task HandleAsync_ShouldRejectMismatchedEnvironment_BeforeReadingOrWritingInterest()
+    {
+        var reader = new InterestReader(new(4, [new("FX", false)]));
+        var writer = new InterestWriter();
+
+        var response = await CreateHandler(reader, writer).HandleAsync(new("FX", true, 4, Guid.NewGuid()), CancellationToken.None);
+
+        Assert.Equal(UpdateMarketCategoryInterestStatus.EnvironmentChanged, response.Status);
+        Assert.Equal(0, reader.ReadCount);
+        Assert.Empty(writer.SavedInterestSets);
     }
 
     /// <summary>
@@ -81,7 +97,7 @@ public sealed class UpdateMarketCategoryInterestHandlerTests
     {
         public Task<AppliedBrokerEnvironmentContext?> ResolveAppliedAsync(CancellationToken cancellationToken) =>
             Task.FromResult<AppliedBrokerEnvironmentContext?>(new(
-                Guid.NewGuid(),
+                AppliedEnvironmentId,
                 "IG",
                 "Demo",
                 "Active",
@@ -119,14 +135,18 @@ public sealed class UpdateMarketCategoryInterestHandlerTests
     private sealed class InterestWriter : IMarketCategoryInstrumentInterestWriter
     {
         public long SavedRevision { get; init; } = 5;
+        public Guid? ExpectedEnvironmentId { get; private set; }
         public List<IReadOnlyList<MarketCategoryInstrumentInterest>> SavedInterestSets { get; } = [];
 
         public Task<long> SaveAsync(
             BrokerEnvironmentKind appliedBrokerEnvironment,
             IReadOnlyList<MarketCategoryInstrumentInterest> interests,
             long expectedRevision,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Guid? expectedEnvironmentId = null,
+            string? requestedBy = null)
         {
+            ExpectedEnvironmentId = expectedEnvironmentId;
             SavedInterestSets.Add(interests);
             return Task.FromResult(SavedRevision);
         }

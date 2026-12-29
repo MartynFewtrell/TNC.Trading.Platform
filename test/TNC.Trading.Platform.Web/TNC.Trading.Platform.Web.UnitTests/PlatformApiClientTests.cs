@@ -101,7 +101,8 @@ public sealed class PlatformApiClientTests
             apiResponses: _ => PlatformWebTestData.CreateJsonResponse(HttpStatusCode.OK, new { Revision = 12L }));
         var client = context.Services.GetRequiredService<PlatformApiClient>();
 
-        var revision = await client.UpdateMarketCategoryInterestAsync("FX", true, 11, CancellationToken.None);
+        var environmentId = Guid.Parse("04bc6313-6485-4367-a618-ebff1a0bd70d");
+        var revision = await client.UpdateMarketCategoryInterestAsync("FX", true, 11, environmentId, CancellationToken.None);
 
         Assert.Equal(12L, revision);
         var request = Assert.Single(context.ApiHandler.Requests);
@@ -109,6 +110,7 @@ public sealed class PlatformApiClientTests
         Assert.EndsWith("/api/platform/market-categories/FX/interest", request.RequestUri, StringComparison.Ordinal);
         Assert.Contains("\"interested\":true", request.Content, StringComparison.Ordinal);
         Assert.Contains("\"expectedRevision\":11", request.Content, StringComparison.Ordinal);
+        Assert.Contains($"\"expectedEnvironmentId\":\"{environmentId}\"", request.Content, StringComparison.Ordinal);
         Assert.StartsWith("Bearer ", request.AuthorizationHeader, StringComparison.Ordinal);
     }
 

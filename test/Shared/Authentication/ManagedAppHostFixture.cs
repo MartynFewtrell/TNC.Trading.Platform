@@ -80,6 +80,24 @@ public sealed class ManagedAppHostFixture : IAsyncLifetime
 
     public HttpClient CreateWebClient() => CreateHttpClient("web", "https");
 
+    public async Task<SqlConnection> OpenDisposableDatabaseAsync(CancellationToken cancellationToken)
+    {
+        var host = application ?? throw new InvalidOperationException("The managed AppHost fixture has not been initialized.");
+        var connectionString = await host.GetConnectionStringAsync("platformdb", cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("The managed AppHost fixture did not expose the platformdb connection string.");
+        var connection = new SqlConnection(connectionString);
+        try
+        {
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
     public async Task ResetAccountPreferencesAsync(string sessionAccountId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionAccountId);

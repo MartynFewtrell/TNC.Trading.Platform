@@ -20,5 +20,7 @@ internal sealed class MarketCategoryInstrumentCollectionRunEntity
     public string QualityStatus { get; set; } = string.Empty;
     public int MissingOptionalValueCount { get; set; }
     public bool IsComplete { get; set; }
+    public string TriggerSource { get; set; } = "Scheduled";
+    public long? CollectionRequestId { get; set; }
     public ICollection<MarketCategoryInstrumentObservationEntity> Observations { get; set; } = [];
 }

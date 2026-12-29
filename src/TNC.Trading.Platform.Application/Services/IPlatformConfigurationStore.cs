@@ -8,6 +8,9 @@ internal interface IPlatformConfigurationStore
 
     Task<PlatformConfigurationSnapshot> GetCurrentAsync(CancellationToken cancellationToken);
 
+    Task<TradingScheduleConfiguration> ReadTradingScheduleAsync(CancellationToken cancellationToken) =>
+        throw new NotSupportedException("A read-only trading schedule is not available.");
+
     Task<PlatformConfigurationSnapshot> GetRuntimeAsync(
         PlatformEnvironmentKind? platformEnvironment,
         BrokerEnvironmentKind? brokerEnvironment,

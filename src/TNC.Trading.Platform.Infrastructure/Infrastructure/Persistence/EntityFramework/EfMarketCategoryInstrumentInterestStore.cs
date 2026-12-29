@@ -19,6 +19,12 @@ internal sealed class EfMarketCategoryInstrumentInterestStore(
     {
         var environmentId = await EfMarketCategoryInstrumentEnvironmentResolver.ResolveAppliedIdAsync(
             dbContext, contextResolver, appliedBrokerEnvironment, cancellationToken, requireExecutable: false).ConfigureAwait(false);
+        return await ReadAsync(environmentId, appliedBrokerEnvironment, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<MarketCategoryInstrumentInterestState> ReadAsync(
+        Guid environmentId, BrokerEnvironmentKind appliedBrokerEnvironment, CancellationToken cancellationToken)
+    {
         var state = await dbContext.MarketCategoryInterestStates.AsNoTracking()
             .SingleOrDefaultAsync(item => item.BrokerEnvironmentId == environmentId, cancellationToken).ConfigureAwait(false);
         var selectedCodes = await dbContext.MarketCategoryInterests.AsNoTracking()
@@ -43,7 +49,9 @@ internal sealed class EfMarketCategoryInstrumentInterestStore(
         BrokerEnvironmentKind appliedBrokerEnvironment,
         IReadOnlyList<MarketCategoryInstrumentInterest> interests,
         long expectedRevision,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? expectedEnvironmentId = null,
+        string? requestedBy = null)
     {
         ArgumentNullException.ThrowIfNull(interests);
         if (expectedRevision < 0)
@@ -51,11 +59,21 @@ internal sealed class EfMarketCategoryInstrumentInterestStore(
             throw new ArgumentOutOfRangeException(nameof(expectedRevision));
         }
 
-        var environmentId = await EfMarketCategoryInstrumentEnvironmentResolver.ResolveAppliedIdAsync(
+        if (requestedBy is { Length: > 256 })
+        {
+            throw new ArgumentException("The requesting actor exceeds the supported length.", nameof(requestedBy));
+        }
+
+        var environmentId = expectedEnvironmentId ?? await EfMarketCategoryInstrumentEnvironmentResolver.ResolveAppliedIdAsync(
             dbContext, contextResolver, appliedBrokerEnvironment, cancellationToken, requireExecutable: false).ConfigureAwait(false);
         await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken).ConfigureAwait(false);
         await MarketCategoryInstrumentSqlLock.AcquireAsync(
+            dbContext, $"MarketCategoryInstruments/{environmentId:N}", "Exclusive", cancellationToken).ConfigureAwait(false);
+        await MarketCategoryInstrumentSqlLock.AcquireAsync(
             dbContext, $"MarketCategoryInstrumentInterests/{environmentId:N}", "Exclusive", cancellationToken).ConfigureAwait(false);
+        await EfMarketCategoryInstrumentEnvironmentResolver.VerifyAppliedAtCommitAsync(
+            dbContext, contextResolver, environmentId, appliedBrokerEnvironment, null, cancellationToken,
+            requireExecutable: false, reportEnvironmentChange: true).ConfigureAwait(false);
         var state = await dbContext.MarketCategoryInterestStates
             .SingleOrDefaultAsync(item => item.BrokerEnvironmentId == environmentId, cancellationToken).ConfigureAwait(false);
         var actualRevision = state?.Revision ?? 0;
@@ -111,14 +129,24 @@ internal sealed class EfMarketCategoryInstrumentInterestStore(
             currentCategorySet.Contains(item.CategoryCode) && !desiredSelected.Contains(item.CategoryCode)));
         var existingSelected = currentSelected.Select(item => item.CategoryCode).ToHashSet(StringComparer.Ordinal);
         var selectedAtUtc = (timeProvider ?? TimeProvider.System).GetUtcNow();
-        dbContext.MarketCategoryInterests.AddRange(desiredSelected
-            .Where(code => !existingSelected.Contains(code))
+        var newSelections = desiredSelected.Where(code => !existingSelected.Contains(code)).ToArray();
+        dbContext.MarketCategoryInterests.AddRange(newSelections
             .Select(code => new MarketCategoryInterestEntity
             {
                 BrokerEnvironmentId = environmentId,
                 CategoryCode = code,
                 SelectedAtUtc = selectedAtUtc
             }));
+        if (newSelections.Length > 0)
+        {
+            var activeCodes = await EfMarketCategoryInstrumentCollectionRequestStore.ActiveRequests(dbContext, environmentId)
+                .Where(item => newSelections.Contains(item.CategoryCode))
+                .Select(item => item.CategoryCode).ToListAsync(cancellationToken).ConfigureAwait(false);
+            dbContext.MarketCategoryInstrumentCollectionRequests.AddRange(newSelections
+                .Except(activeCodes, StringComparer.Ordinal)
+                .Select(code => EfMarketCategoryInstrumentCollectionRequestStore.NewRequest(environmentId, code,
+                    MarketCategoryInstrumentRequestSource.Interest, selectedAtUtc, requestedBy)));
+        }
 
         var newRevision = checked(actualRevision + 1);
         if (state is null)
@@ -136,7 +164,8 @@ internal sealed class EfMarketCategoryInstrumentInterestStore(
 
         await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         await EfMarketCategoryInstrumentEnvironmentResolver.VerifyAppliedAtCommitAsync(
-            dbContext, contextResolver, environmentId, appliedBrokerEnvironment, null, cancellationToken, requireExecutable: false).ConfigureAwait(false);
+            dbContext, contextResolver, environmentId, appliedBrokerEnvironment, null, cancellationToken,
+            requireExecutable: false, reportEnvironmentChange: true).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return newRevision;
     }

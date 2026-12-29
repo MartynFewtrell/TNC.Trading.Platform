@@ -41,6 +41,9 @@ The implemented application is focused on:
 - scheduled market-category and instrument collection for configured,
   supported applied IG market-data environments, with per-environment
   request budgets
+- a durable SQL queue for one-off collection when interest is selected, when
+  an Operator or Administrator opens a never-collected category (preview), or
+  retries a failed collection
 - Viewer browsing of saved snapshots and Operator-managed category interest
   and collection frequency/allowance controls
 
@@ -57,11 +60,16 @@ This workflow is read-only:
 - no account-changing or write-capable IG operations are issued
 
 The separate market-data collector refreshes categories before instruments
-within the active local trading schedule. It collects only currently interested
-categories, validates every provider page before publishing a new SQL snapshot,
-and preserves the last complete snapshot on failure. Browsing and preference
-updates use SQL only. Complete observations are retained online in SQL without
-an automatic retention purge; this history is not yet an analytics API.
+within the active local trading schedule. Scheduled refreshes collect only
+currently interested categories; queued one-off requests also collect a
+previewed or retried category without selecting its interest or adding it to
+scheduled refreshes. Both share the same daily request allowance, which is
+the effective size limit because there is no fixed per-category cap. Every
+provider page is validated before a new SQL snapshot is published, and the
+last complete snapshot is preserved on failure. Browsing and preference
+updates use SQL only. Complete observations are retained online in SQL,
+labelled as scheduled or on-demand, without an automatic retention purge;
+this history is not yet an analytics API.
 
 The proof data includes the preferred account name, account ID, balance, open-position count, and retrieval timestamp. The platform also continues to expose the operational control plane needed around that connectivity:
 
@@ -183,7 +191,7 @@ The operator UI includes these principal routes:
 - `/` is the public landing page and signed-in operator home
 - `/status` shows environment, trading schedule, auth state, retry state, and recent auth events for viewer-capable operators
 - `/market-categories` shows saved categories and collector status; Operators can manage shared interest
-- `/market-categories/{CategoryCode}/instruments` browses a saved snapshot using protected keyset paging
+- `/market-categories/{CategoryCode}/instruments` browses a saved snapshot using protected keyset paging, shows collection progress or waiting/failure status, and lets Operators and Administrators preview a never-collected category or retry an eligible failure
 - `/configuration` shows editable configuration, secret-presence indicators, and write-only credential update fields for operator-capable users
 - `/administration/authentication` shows the admin-only auth summary surface
 
@@ -202,6 +210,7 @@ The current implementation persists or models the following record types:
 - configuration audits
 - notification records
 - market-category catalogue, shared interest, collection settings and cycle state
+- environment-scoped instrument collection requests and their retained outcomes
 - versioned current instrument snapshots and retained complete collection observations
 
 See [Architecture](architecture.md) and [Runtime behavior](runtime-behavior.md) for more detail.
@@ -211,7 +220,7 @@ See [Architecture](architecture.md) and [Runtime behavior](runtime-behavior.md) 
 The following capabilities are planned at the product level but are not implemented in the application today:
 
 - broker-provider integrations beyond IG
-- streaming prices, live-price freshness enforcement, and on-demand instrument refresh
+- streaming prices, live-price freshness enforcement, and a general on-demand refresh control for already-collected categories
 - strategy execution
 - order submission and trade lifecycle management
 - end-of-day position flattening

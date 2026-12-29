@@ -106,18 +106,46 @@ client calls IG directly.
 
 `MarketCategoryInstruments` is a separate Application slice with inward-owned
 ports for the IG gateway, environment-scoped interest and frequency, durable
-request budget, cycle coordination, status, and saved snapshots. Infrastructure
-owns the scheduled hosted worker, IG session/page transport and full-response
-validation, SQL leases/fencing, and persistence. API handlers expose protected
-use cases; Web renders saved data and writes operator intent only. Category
-refresh and instrument acquisition run only for the supported applied IG
-market-data environment inside its configured local trading schedule.
+request budget, the collection request queue, cycle coordination, status, and
+saved snapshots. Application owns the scheduled cycle coordinator, the queued
+request processor and its retry disposition. Infrastructure owns IG
+session/page transport and full-response validation, the SQL request store,
+leases/fencing, and persistence. The API hosts `MarketCategoryInstrumentCollector`,
+which runs the scheduled and queued loops as independent scoped ticks, and
+exposes protected use cases; Web renders saved data and writes operator intent
+or queue commands only. Category refresh and instrument acquisition run only
+for the supported applied IG market-data environment inside its configured
+local trading schedule.
+
+`MarketCategoryInstrumentCollectionRequestEntity` is the durable,
+environment-scoped on-demand queue. Each row records the broker environment,
+category code, source (`Interest`, `Preview`, `Reconciliation`, or `Retry`),
+request time and actor, state, next eligible time, lease owner/fence/expiry,
+attempt and transient-failure counts, safe reason code, discovered page count,
+and the resulting collection ID. States are `Queued`, `Running`,
+`WaitingForWindow`, `WaitingForAllowance`, `Failed`, `Succeeded`, and
+`Removed`; a filtered unique index allows at most one active request per
+environment and category. Enqueue, claim, renewal, release and completion take
+a per-environment SQL application lock and verify the applied environment
+before commit. Claims increment the fence; renewal, page-count recording,
+release, and completion succeed only for the current owner, fence, and
+unexpired lease. Renewal, page-count recording, and completion also require
+the claimed category catalogue revision, and a release after a catalogue
+change requeues the request with reason `CatalogueChanged`. Catalogue removal marks
+active requests `Removed` and retains terminal history; a returning selected
+category can be queued again by reconciliation. Request rows are not deleted.
 
 The relational model separates mutable catalogue/current state from retained
 history. `MarketCategoryInstrumentEntity` is the current versioned page source;
 `MarketCategoryInstrumentCollectionRunEntity` and
 `MarketCategoryInstrumentObservationEntity` retain complete collection
-provenance and values, partitioned by broker environment and category.
+provenance and values, partitioned by broker environment and category. Each
+run records `TriggerSource`: `Scheduled` runs have no request reference and
+remain unique per category, trading day, and slot; `OnDemand` runs reference
+the queued request that produced them, at most one complete run per request,
+and are attributed to the slot current at publication. The
+`AddMarketCategoryInstrumentCollectionRequests` migration backfills existing
+runs as `Scheduled`.
 `MarketCategoryInterestEntity` and `MarketCategoryInterestStateEntity` store
 shared operator selections and their concurrency revision.
 `InstrumentCollectionSettingsEntity`, `InstrumentCollectionCycleStateEntity`,
@@ -616,7 +644,8 @@ The current `PlatformDbContext` stores these entities:
 | `AccountPreferencesDesiredStateAuditEntity` | Historical Account Preferences desired-state audit. |
 | `AccountPreferencesOperationEntity` | In-flight Account Preferences operation journal. |
 | `MarketCategoryInstrumentCatalogStateEntity` and `MarketCategoryInstrumentEntity` | Current snapshot revision and versioned SQL rows used by bounded saved-instrument pages. |
-| `MarketCategoryInstrumentCollectionRunEntity` and `MarketCategoryInstrumentObservationEntity` | Complete run provenance and immutable instrument observations retained for analysis. |
+| `MarketCategoryInstrumentCollectionRunEntity` and `MarketCategoryInstrumentObservationEntity` | Complete run provenance, including `Scheduled` or `OnDemand` trigger source and request reference, and immutable instrument observations retained for analysis. |
+| `MarketCategoryInstrumentCollectionRequestEntity` | Environment-scoped durable queue and retained history of Interest, preview, reconciliation, and retry collection requests with fenced leases and safe outcomes. |
 | `MarketCategoryInterestEntity` and `MarketCategoryInterestStateEntity` | Environment-scoped category interest and optimistic-concurrency revision. |
 | `InstrumentCollectionSettingsEntity`, `InstrumentCollectionCycleStateEntity`, and `InstrumentCollectionCategoryAttemptEntity` | Applied-environment frequency/allowance, durable cycle lease and request budget, and per-category retry/outcome state. |
 | `DataProtectionKey` | Shared host key-ring material; not broker-environment retirement data. |

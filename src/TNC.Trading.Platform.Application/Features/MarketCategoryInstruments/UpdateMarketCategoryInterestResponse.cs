@@ -5,6 +5,7 @@ internal enum UpdateMarketCategoryInterestStatus
     Saved,
     CategoryNotFound,
     RevisionConflict,
+    EnvironmentChanged,
     AppliedEnvironmentUnavailable
 }
 

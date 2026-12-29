@@ -26,7 +26,8 @@ At this stage the platform provides:
 - delegated bearer-token propagation from the Blazor host to the protected API
 - SQL-backed operator-managed configuration and named broker-environment
   catalog in the supported local runtime
-- schedule-gated IG market-category and instrument collection, with saved
+- schedule-gated IG market-category and instrument collection, plus a durable
+  SQL queue for one-off Interest, preview, and retry collection, with saved
   SQL snapshots and retained complete observations
 - protected storage for IG credentials using ASP.NET Core Data Protection
 - auth-state supervision, retry scheduling, notification recording, and operational event history

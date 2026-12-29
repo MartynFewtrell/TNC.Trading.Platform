@@ -128,6 +128,7 @@ internal static class PlatformInfrastructureServiceCollectionExtensions
         services.AddScoped<IMarketCategoryInstrumentCycleStore>(provider =>
             provider.GetRequiredService<EfMarketCategoryInstrumentCycleStore>());
         services.AddScoped<IMarketCategoryInstrumentRequestBudget, EfMarketCategoryInstrumentRequestBudget>();
+        services.AddScoped<IMarketCategoryInstrumentCollectionRequestStore, EfMarketCategoryInstrumentCollectionRequestStore>();
         services.AddScoped<IMarketCategoryInstrumentStatusReader, EfMarketCategoryInstrumentStatusReader>();
         services.AddSingleton<IgProviderRequestThrottle>();
         services.AddHttpClient<IgRestGatewayClient>();

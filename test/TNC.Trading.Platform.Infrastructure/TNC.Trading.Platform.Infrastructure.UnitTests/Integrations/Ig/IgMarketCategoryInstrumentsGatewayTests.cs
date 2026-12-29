@@ -311,7 +311,7 @@ public sealed class IgMarketCategoryInstrumentsGatewayTests
     }
 
     /// <summary>
-    /// Trace: Market Category Instruments Work Item 3. Verifies missing pagination metadata, wrong page numbering/size, impossible counts, hard caps, and inconsistent response lengths are rejected.
+    /// Trace: Market Category Instruments Work Item 3 and durable collection Work Item 2. Verifies missing metadata, wrong page numbering/size, impossible counts, and inconsistent response lengths are rejected even above former caps.
     /// Expected: invalid first-page metadata returns InvalidCollection or IncompleteCollection before any complete snapshot can be produced.
     /// Why: accepting defaulted or contradictory metadata risks publishing a partial provider catalogue.
     /// </summary>
@@ -654,6 +654,195 @@ public sealed class IgMarketCategoryInstrumentsGatewayTests
         Assert.All(budget.Contexts, observed => Assert.Equal(context, observed));
     }
 
+    /// <summary>
+    /// Trace: Work Item 2. Verifies both controlled endpoint profiles collect 101 pages and 15,001 instruments
+    /// with exactly one charged session and one charged request per page, rather than truncating at either former cap.
+    /// </summary>
+    [Theory]
+    [InlineData("Demo", "IgDemo")]
+    [InlineData("Live", "IgLive")]
+    public async Task CollectCompleteAsync_ShouldReturnEveryInstrument_WhenTotalsExceedFormerCaps(
+        string kind,
+        string profile)
+    {
+        const int pageSize = 150;
+        const int totalPages = 101;
+        const int totalResults = 15_001;
+        var handler = new ControlledHandler(request =>
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                return SessionResponse("cst", "security");
+            }
+
+            var page = int.Parse(QueryValue(request.Uri, "pageNumber"), System.Globalization.CultureInfo.InvariantCulture);
+            var offset = page * pageSize;
+            var instruments = Enumerable.Range(offset, Math.Min(pageSize, totalResults - offset))
+                .Select(index => Instrument($"EPIC-{index}", $"Instrument {index}")).ToArray();
+            return PageResponse(page, pageSize, totalPages, totalResults, instruments);
+        });
+        var budget = new FakeRequestBudget(capacity: 102);
+
+        var result = await CreateGateway(handler, budget, Context(profile, kind))
+            .CollectCompleteAsync(Enum.Parse<BrokerEnvironmentKind>(kind), "INDICES", BudgetContext(), CancellationToken.None);
+
+        var collection = Assert.IsType<MarketCategoryInstrumentCollectionResult.Complete>(result).Collection;
+        Assert.Equal(Enumerable.Range(0, totalPages), collection.Metadata.PageNumbersFetched);
+        Assert.Equal(totalResults, collection.Instruments.Count);
+        Assert.Equal(102, handler.Requests.Count);
+        Assert.Equal(102, budget.Reservations);
+    }
+
+    /// <summary>
+    /// Trace: Work Item 2. Distinguishes unset/zero capacity, capacity too small to discover,
+    /// and today's exhaustion. Each denial occurs before any provider call or charge.
+    /// </summary>
+    [Theory]
+    [InlineData(null, 0, "AllowanceUnavailable")]
+    [InlineData(0, 0, "AllowanceZero")]
+    [InlineData(1, 0, "AllowanceTooSmall")]
+    [InlineData(10, 10, "AllowanceExceeded")]
+    public async Task CollectCompleteAsync_ShouldNotSpend_WhenDiscoveryCannotFit(int? capacity, int usage, string expected)
+    {
+        var handler = new ControlledHandler(_ => throw new InvalidOperationException("No call expected."));
+        var budget = new FakeRequestBudget(capacity: capacity, priorUsage: usage);
+
+        var result = await CreateGateway(handler, budget)
+            .CollectCompleteAsync(BrokerEnvironmentKind.Demo, "INDICES", BudgetContext(), CancellationToken.None);
+
+        AssertFailure(result, Enum.Parse<MarketCategoryInstrumentFailureCategory>(expected));
+        Assert.Equal(0, budget.Reservations);
+        Assert.Empty(handler.Requests);
+    }
+
+    /// <summary>
+    /// Trace: Work Item 2. After a first-page 401 and replay, four requests are spent but two
+    /// pages are still needed. Five units cannot finish today, while six units can finish exactly.
+    /// </summary>
+    [Theory]
+    [InlineData(5, false, 4)]
+    [InlineData(6, true, 6)]
+    public async Task CollectCompleteAsync_ShouldSizeFromActualCharges_WhenFirstPageRequiresAuthReplay(
+        int capacity, bool completes, int expectedCalls)
+    {
+        var pageZeroCalls = 0;
+        var handler = new ControlledHandler(request =>
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                return SessionResponse("cst", "security");
+            }
+
+            var page = int.Parse(QueryValue(request.Uri, "pageNumber"), System.Globalization.CultureInfo.InvariantCulture);
+            return page == 0 && ++pageZeroCalls == 1
+                ? Response(HttpStatusCode.Unauthorized, "{}")
+                : PageResponse(page, 1, 3, 3, Instrument($"EPIC-{page}", $"Instrument {page}"));
+        });
+        var budget = new FakeRequestBudget(capacity: capacity);
+
+        var result = await CreateGateway(handler, budget, pageSize: 1)
+            .CollectCompleteAsync(BrokerEnvironmentKind.Demo, "INDICES", BudgetContext(), CancellationToken.None);
+
+        Assert.Equal(new (long, long)[] { (2, 2), (4, 2) }, budget.FitCosts);
+        if (completes)
+        {
+            Assert.Equal(3, Assert.IsType<MarketCategoryInstrumentCollectionResult.Complete>(result).Collection.Instruments.Count);
+        }
+        else
+        {
+            AssertFailure(result, MarketCategoryInstrumentFailureCategory.AllowanceExceeded);
+        }
+
+        Assert.Equal(expectedCalls, handler.Requests.Count);
+        Assert.Equal(expectedCalls, budget.Reservations);
+    }
+
+    /// <summary>
+    /// Trace: Work Item 2. Valid first-page metadata with the largest representable result count
+    /// must exceed capacity once the session is included, without an overflow or upfront allocation.
+    /// </summary>
+    [Fact]
+    public async Task CollectCompleteAsync_ShouldRejectFullDayOversize_WhenSessionPushesCostPastIntRange()
+    {
+        var handler = new ControlledHandler(request => request.Method == HttpMethod.Post
+            ? SessionResponse("cst", "security")
+            : PageResponse(0, 1, int.MaxValue, int.MaxValue, Instrument("EPIC", "Instrument")));
+        var budget = new FakeRequestBudget(capacity: int.MaxValue);
+
+        var result = await CreateGateway(handler, budget, pageSize: 1)
+            .CollectCompleteAsync(BrokerEnvironmentKind.Demo, "INDICES", BudgetContext(), CancellationToken.None);
+
+        AssertFailure(result, MarketCategoryInstrumentFailureCategory.AllowanceTooSmall);
+        Assert.Equal((1L + int.MaxValue, int.MaxValue - 1L), budget.FitCosts.Last());
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task CollectCompleteAsync_ShouldNotSend_WhenAdmissionExpiresBeforeSend()
+    {
+        var handler = SuccessfulSinglePage(Instrument("EPIC", "Instrument"));
+        var budget = new FakeRequestBudget { AdmissionDeadline = DateTimeOffset.UtcNow.AddSeconds(-1) };
+
+        var result = await CreateGateway(handler, budget)
+            .CollectCompleteAsync(BrokerEnvironmentKind.Demo, "INDICES", BudgetContext(), CancellationToken.None);
+
+        AssertFailure(result, MarketCategoryInstrumentFailureCategory.LeaseLost);
+        Assert.Equal(1, budget.Reservations);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task CollectCompleteAsync_ShouldCancelInFlightCallAndRetainCharge_WhenOwnershipIsLost()
+    {
+        var handler = new BlockingHandler();
+        using var client = new HttpClient(handler);
+        var budget = new FakeRequestBudget
+        {
+            AdmissionDeadline = DateTimeOffset.UtcNow.AddMinutes(2),
+            IsActive = () => !handler.Started.Task.IsCompleted
+        };
+        var gateway = new IgMarketCategoryInstrumentsGateway(client, new FakeCredentialService(),
+            new FakeContextResolver(Context("IgDemo", "Demo")), budget, new IgProviderRequestThrottle(TimeSpan.Zero));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        var result = await gateway.CollectCompleteAsync(BrokerEnvironmentKind.Demo, "INDICES",
+            BudgetContext() with { CategoryCode = "INDICES" }, timeout.Token);
+
+        AssertFailure(result, MarketCategoryInstrumentFailureCategory.LeaseLost);
+        Assert.True(handler.Started.Task.IsCompletedSuccessfully);
+        Assert.Equal(1, budget.Reservations);
+    }
+
+    [Fact]
+    public async Task CollectCompleteAsync_ShouldRecheckKnownCostBeforeAnyLaterSpend()
+    {
+        var handler = SuccessfulSinglePage(Instrument("EPIC", "Instrument"));
+        var budget = new FakeRequestBudget(capacity: 3);
+        var context = BudgetContext();
+        var claim = new MarketCategoryInstrumentRequestClaim(Guid.NewGuid(), BrokerEnvironmentKind.Demo, 1, "INDICES",
+            1, context.LeaseOwner, context.LeaseFence, DateTimeOffset.UtcNow.AddMinutes(2), 2, 4);
+
+        var result = await CreateGateway(handler, budget).CollectCompleteAsync(BrokerEnvironmentKind.Demo, "INDICES",
+            context with { RequestClaim = claim }, CancellationToken.None);
+
+        AssertFailure(result, MarketCategoryInstrumentFailureCategory.AllowanceTooSmall);
+        Assert.Equal((5L, 5L), Assert.Single(budget.FitCosts));
+        Assert.Equal(0, budget.Reservations);
+        Assert.Empty(handler.Requests);
+    }
+
+    private sealed class BlockingHandler : HttpMessageHandler
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            throw new InvalidOperationException("The scripted call must stop through cancellation.");
+        }
+    }
+
     private static IgMarketCategoryInstrumentsGateway CreateGateway(
         ControlledHandler? handler = null,
         FakeRequestBudget? budget = null,
@@ -807,11 +996,41 @@ public sealed class IgMarketCategoryInstrumentsGatewayTests
             Task.FromResult(CurrentContext?.BrokerEnvironmentId == brokerEnvironmentId ? CurrentContext : null);
     }
 
-    private sealed class FakeRequestBudget(Func<int, bool>? allowReservation = null) : IMarketCategoryInstrumentRequestBudget
+    private sealed class FakeRequestBudget(
+        Func<int, bool>? allowReservation = null,
+        int? capacity = int.MaxValue,
+        int priorUsage = 0) : IMarketCategoryInstrumentRequestBudget
     {
         private readonly Func<int, bool> reserve = allowReservation ?? (_ => true);
         public int Reservations { get; private set; }
+        public DateTimeOffset? AdmissionDeadline { get; init; }
+        public Func<bool> IsActive { get; init; } = () => true;
         public List<MarketCategoryInstrumentRequestBudgetContext> Contexts { get; } = [];
+        public List<(long Fresh, long Remaining)> FitCosts { get; } = [];
+
+        public Task<bool> IsExecutionContextStillActiveAsync(BrokerEnvironmentKind environment,
+            MarketCategoryInstrumentRequestBudgetContext context, CancellationToken cancellationToken) =>
+            Task.FromResult(!context.ScheduleCancellationToken.IsCancellationRequested && IsActive());
+
+        public Task<MarketCategoryInstrumentFailureCategory?> CheckFitAsync(
+            BrokerEnvironmentKind environment,
+            MarketCategoryInstrumentRequestBudgetContext context,
+            long freshAttemptCost,
+            long remainingAttemptCost,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            FitCosts.Add((freshAttemptCost, remainingAttemptCost));
+            MarketCategoryInstrumentFailureCategory? reason = capacity switch
+            {
+                null => MarketCategoryInstrumentFailureCategory.AllowanceUnavailable,
+                <= 0 => MarketCategoryInstrumentFailureCategory.AllowanceZero,
+                int available when freshAttemptCost > available => MarketCategoryInstrumentFailureCategory.AllowanceTooSmall,
+                int available when remainingAttemptCost > available - (long)priorUsage - Reservations => MarketCategoryInstrumentFailureCategory.AllowanceExceeded,
+                _ => null
+            };
+            return Task.FromResult(reason);
+        }
 
         public Task<bool> TryReserveAsync(
             BrokerEnvironmentKind environment,
@@ -821,8 +1040,15 @@ public sealed class IgMarketCategoryInstrumentsGatewayTests
             cancellationToken.ThrowIfCancellationRequested();
             Contexts.Add(context);
             Reservations++;
-            return Task.FromResult(reserve(Reservations));
+            return Task.FromResult(reserve(Reservations)
+                && capacity is { } limit && Reservations + (long)priorUsage <= limit);
         }
+
+        public async Task<DateTimeOffset?> TryAdmitInstrumentCallAsync(
+            BrokerEnvironmentKind environment, MarketCategoryInstrumentRequestBudgetContext context,
+            CancellationToken cancellationToken) =>
+            await TryReserveAsync(environment, context, cancellationToken)
+                ? AdmissionDeadline ?? context.ScheduleWindowEndUtc ?? DateTimeOffset.MaxValue : null;
     }
 
     private sealed class ControlledHandler(Func<RequestCapture, HttpResponseMessage> respond) : HttpMessageHandler

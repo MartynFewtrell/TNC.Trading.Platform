@@ -76,6 +76,22 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
         Assert.Equal(0, harness.PublishedCategories);
     }
 
+    [Fact]
+    public async Task ExecuteDueCycleAsync_LeavesContendedCategoryPendingAndCollectsOtherCategories()
+    {
+        var harness = new CycleHarness();
+        harness.ConfigureContentionForFirstSelectedCategory();
+
+        await harness.ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal("CategoryClaimPending", harness.Status);
+        Assert.Equal("Pending", harness.CycleOutcome);
+        Assert.Equal(0, harness.CategoryAttemptCount("A"));
+        Assert.Equal(0, harness.FailedCategories);
+        Assert.Equal(1, harness.CompletedCategories);
+        Assert.Equal("B-EPIC", harness.SnapshotEpic("B"));
+    }
+
     private static MarketCategoryInstrumentCollection CreateCollection(string categoryCode)
     {
         var instrument = CreateInstrument($"{categoryCode}-EPIC");
@@ -163,6 +179,8 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
         public int CategoryAttemptCount(string categoryCode) => CycleStore.CategoryAttempts.GetValueOrDefault(categoryCode);
 
         public void ConfigureFailureForFirstSelectedCategory() => Gateway.ConfigureFailureForA();
+
+        public void ConfigureContentionForFirstSelectedCategory() => CycleStore.ContendedCategory = "A";
 
         public void ConfigureCloseDuringCollection() => Gateway.ConfigureClose(Clock.AdvanceTo);
 
@@ -306,6 +324,23 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
 
         private sealed class FakeCycleStore : IMarketCategoryInstrumentCycleStore
         {
+            public string? ContendedCategory { get; set; }
+
+            async Task<MarketCategoryInstrumentCategoryAdmission> IMarketCategoryInstrumentCycleStore.AdmitCategoryAsync(
+                MarketCategoryInstrumentCycleLease lease, string categoryCode, long catalogueRevision,
+                DateTimeOffset nowUtc, CancellationToken cancellationToken)
+            {
+                if (ContendedCategory == categoryCode)
+                {
+                    return new(MarketCategoryInstrumentCategoryAdmissionKind.Contended);
+                }
+
+                var reserved = await ((IMarketCategoryInstrumentCycleStore)this)
+                    .TryReserveCategoryAttemptAsync(lease, categoryCode, nowUtc, cancellationToken);
+                return new(reserved ? MarketCategoryInstrumentCategoryAdmissionKind.Acquired
+                    : MarketCategoryInstrumentCategoryAdmissionKind.Unavailable);
+            }
+
             public Dictionary<string, int> CategoryAttempts { get; } = new(StringComparer.Ordinal);
             public string? LastCycleOutcome { get; private set; }
 

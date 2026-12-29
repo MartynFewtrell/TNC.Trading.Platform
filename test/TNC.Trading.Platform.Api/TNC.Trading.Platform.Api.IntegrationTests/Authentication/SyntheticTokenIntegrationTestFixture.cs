@@ -1,4 +1,5 @@
-﻿using TNC.Trading.Platform.TestShared.Authentication;
+﻿using Microsoft.Data.SqlClient;
+using TNC.Trading.Platform.TestShared.Authentication;
 
 namespace TNC.Trading.Platform.Api.IntegrationTests.Authentication;
 
@@ -30,4 +31,7 @@ public sealed class SyntheticTokenIntegrationTestFixture : IAsyncLifetime
     {
         return managedFixture.CreateApiClient();
     }
+
+    internal Task<SqlConnection> OpenDisposableDatabaseAsync(CancellationToken cancellationToken) =>
+        managedFixture.OpenDisposableDatabaseAsync(cancellationToken);
 }

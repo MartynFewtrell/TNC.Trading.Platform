@@ -22,19 +22,25 @@ internal sealed class UpdateMarketCategoryInterestHandler(
         }
 
         var applied = await appliedEnvironmentResolver.ResolveAppliedAsync(cancellationToken).ConfigureAwait(false);
+        if (applied is not null && request.ExpectedEnvironmentId is { } expected && expected != applied.BrokerEnvironmentId)
+        {
+            return new(UpdateMarketCategoryInterestStatus.EnvironmentChanged, null);
+        }
+
         if (!MarketCategoryInstrumentEnvironment.TryGetSupported(applied, out var appliedEnvironment))
         {
             return new(UpdateMarketCategoryInterestStatus.AppliedEnvironmentUnavailable, null);
         }
 
-        var categories = await categorySnapshotStore.GetAsync(cancellationToken).ConfigureAwait(false);
+        var id = applied.BrokerEnvironmentId;
+        var categories = await categorySnapshotStore.GetAsync(id, cancellationToken).ConfigureAwait(false);
         if (categories is null || !categories.Categories.Any(item =>
                 string.Equals(item.Code, request.CategoryCode, StringComparison.Ordinal)))
         {
             return new(UpdateMarketCategoryInterestStatus.CategoryNotFound, null);
         }
 
-        var current = await interestReader.ReadAsync(appliedEnvironment, cancellationToken).ConfigureAwait(false);
+        var current = await interestReader.ReadAsync(id, appliedEnvironment, cancellationToken).ConfigureAwait(false);
         if (current.Revision != request.ExpectedRevision)
         {
             return new(UpdateMarketCategoryInterestStatus.RevisionConflict, current.Revision);
@@ -51,13 +57,19 @@ internal sealed class UpdateMarketCategoryInterestHandler(
                 appliedEnvironment,
                 interests,
                 request.ExpectedRevision,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                id,
+                request.RequestedBy).ConfigureAwait(false);
             return new(UpdateMarketCategoryInterestStatus.Saved, revision);
         }
         catch (MarketCategoryInstrumentInterestConflictException)
         {
-            var latest = await interestReader.ReadAsync(appliedEnvironment, cancellationToken).ConfigureAwait(false);
+            var latest = await interestReader.ReadAsync(id, appliedEnvironment, cancellationToken).ConfigureAwait(false);
             return new(UpdateMarketCategoryInterestStatus.RevisionConflict, latest.Revision);
+        }
+        catch (MarketCategoryInstrumentEnvironmentChangedException)
+        {
+            return new(UpdateMarketCategoryInterestStatus.EnvironmentChanged, null);
         }
     }
 }

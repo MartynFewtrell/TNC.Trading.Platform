@@ -6,4 +6,7 @@ internal sealed record MarketCategoryInstrumentPageViewModel(
     long? SnapshotVersion,
     DateTimeOffset? LastRetrievedAtUtc,
     IReadOnlyList<MarketCategoryInstrumentViewModel> Instruments,
-    string? NextCursor);
+    string? NextCursor,
+    Guid? AppliedEnvironmentId = null,
+    bool Interested = false,
+    MarketCategorySavedRequestViewModel? Request = null);

@@ -10,4 +10,6 @@ internal sealed record UpdateMarketCategoryInterestHttpRequest
 
     [JsonRequired]
     public required long ExpectedRevision { get; init; }
+
+    public Guid? ExpectedEnvironmentId { get; init; }
 }

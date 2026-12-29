@@ -16,5 +16,7 @@ internal enum MarketCategoryInstrumentFailureCategory
     Cancelled,
     Timeout,
     Unauthorized,
-    Rejected
+    Rejected,
+    AllowanceTooSmall,
+    AllowanceZero
 }

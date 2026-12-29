@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using TNC.Trading.Platform.Application.Configuration;
+using TNC.Trading.Platform.Application.Features.MarketCategoryInstruments;
 using TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities;
 
 namespace TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework;
@@ -13,7 +14,8 @@ internal static class EfMarketCategoryInstrumentEnvironmentResolver
         BrokerEnvironmentKind expectedEnvironment,
         string? expectedEndpointProfile,
         CancellationToken cancellationToken,
-        bool requireExecutable = true)
+        bool requireExecutable = true,
+        bool reportEnvironmentChange = false)
     {
         if (!dbContext.Database.IsRelational())
         {
@@ -31,7 +33,7 @@ internal static class EfMarketCategoryInstrumentEnvironmentResolver
                 || (expectedEndpointProfile is not null
                     && !string.Equals(applied.EndpointProfile, expectedEndpointProfile, StringComparison.Ordinal)))
             {
-                throw new InvalidOperationException("The applied IG environment or endpoint profile changed before persistence could commit.");
+                throw EnvironmentChanged(reportEnvironmentChange);
             }
 
             return;
@@ -57,9 +59,13 @@ internal static class EfMarketCategoryInstrumentEnvironmentResolver
             || (expectedEndpointProfile is not null
                 && !string.Equals(environment.EndpointProfile, expectedEndpointProfile, StringComparison.Ordinal)))
         {
-            throw new InvalidOperationException("The applied IG environment or endpoint profile changed before persistence could commit.");
+            throw EnvironmentChanged(reportEnvironmentChange);
         }
     }
+
+    private static InvalidOperationException EnvironmentChanged(bool typed) => typed
+        ? new MarketCategoryInstrumentEnvironmentChangedException()
+        : new InvalidOperationException("The applied IG environment or endpoint profile changed before persistence could commit.");
 
     internal static async Task<Guid> ResolveAppliedIdAsync(
         PlatformDbContext dbContext,

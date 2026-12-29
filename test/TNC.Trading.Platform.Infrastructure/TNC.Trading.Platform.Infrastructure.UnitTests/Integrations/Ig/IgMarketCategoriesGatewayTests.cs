@@ -246,6 +246,11 @@ public sealed class IgMarketCategoriesGatewayTests
         private readonly Func<int, bool> reserve = allowReservation ?? (_ => true);
         public int Reservations { get; private set; }
 
+        public Task<MarketCategoryInstrumentFailureCategory?> CheckFitAsync(
+            BrokerEnvironmentKind environment, MarketCategoryInstrumentRequestBudgetContext context,
+            long freshAttemptCost, long remainingAttemptCost, CancellationToken cancellationToken) =>
+            throw new NotSupportedException("Catalogue requests do not use instrument page sizing.");
+
         public Task<bool> TryReserveAsync(BrokerEnvironmentKind environment, MarketCategoryInstrumentRequestBudgetContext context, CancellationToken cancellationToken) =>
             Task.FromResult(reserve(++Reservations));
     }

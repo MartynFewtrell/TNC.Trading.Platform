@@ -111,17 +111,20 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
         var fence = await cycleStore.TryAcquireLeaseAsync(lease, nowUtc, LeaseDuration, cancellationToken).ConfigureAwait(false);
         if (fence is null)
         {
-            return new("AlreadyObservedOrLeased", nextWake, 0, 0);
+            var recheck = clock.GetUtcNow().AddSeconds(3);
+            return new("AlreadyObservedOrLeased", recheck < nextWake ? recheck : nextWake, 0, 0);
         }
 
         lease = lease with { Fence = fence.Value };
-        using var deadline = clock.CreateDeadlineCancellationSource(windowEnd - nowUtc);
+        var callDeadline = nextWake > nowUtc && nextWake < windowEnd ? nextWake : windowEnd;
+        using var deadline = clock.CreateDeadlineCancellationSource(callDeadline - nowUtc);
         using var scheduleCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         var scheduleToken = scheduleCancellation.Token;
 
         try
         {
-            var prerequisiteSucceeded = await RefreshCategoryPrerequisiteAsync(
+            var prerequisiteSucceeded = await cycleStore.HasCompletedPrerequisiteAsync(lease, cancellationToken).ConfigureAwait(false)
+                || await RefreshCategoryPrerequisiteAsync(
                 lease,
                 configuration.TradingSchedule,
                 scheduleToken,
@@ -151,6 +154,7 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
             var providerPages = 0;
             var collectionIds = new List<Guid>();
             var cycleInterrupted = false;
+            var pending = false;
             foreach (var categoryCode in plan.CategoriesToCollect)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -169,12 +173,20 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
                         frequency.ForTradingDay(day),
                         configuration.TradingSchedule,
                         scheduleToken,
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        callDeadline).ConfigureAwait(false);
                 if (outcome.Succeeded)
                 {
                     completed++;
                     providerPages += outcome.ProviderPages;
-                    collectionIds.Add(outcome.CollectionId!.Value);
+                    if (outcome.CollectionId is { } collectionId)
+                    {
+                        collectionIds.Add(collectionId);
+                    }
+                }
+                else if (outcome.Contended)
+                {
+                    pending = true;
                 }
                 else
                 {
@@ -201,11 +213,11 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
             await cycleStore.CompleteCycleAsync(
                 lease,
                 clock.GetUtcNow().ToUniversalTime(),
-                "Completed",
+                pending ? "Pending" : "Completed",
                 cancellationToken).ConfigureAwait(false);
             return new(
-                failed == 0 ? "Completed" : "CompletedWithCategoryFailures",
-                nextWake,
+                pending ? "CategoryClaimPending" : failed == 0 ? "Completed" : "CompletedWithCategoryFailures",
+                pending && clock.GetUtcNow().AddSeconds(3) < nextWake ? clock.GetUtcNow().AddSeconds(3) : nextWake,
                 completed,
                 failed,
                 providerPages,
@@ -286,15 +298,22 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
         int updatesPerDay,
         TradingScheduleConfiguration schedule,
         CancellationToken scheduleToken,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DateTimeOffset callDeadline)
     {
         for (var retry = 0; retry <= 2; retry++)
         {
-            if (!await CanContinueAsync(lease, schedule, scheduleToken, cancellationToken).ConfigureAwait(false)
-                || !await cycleStore.TryReserveCategoryAttemptAsync(
-                    lease, categoryCode, clock.GetUtcNow().ToUniversalTime(), cancellationToken).ConfigureAwait(false))
+            if (!await CanContinueAsync(lease, schedule, scheduleToken, cancellationToken).ConfigureAwait(false))
             {
                 return new(false, 0, null);
+            }
+
+            var admission = await cycleStore.AdmitCategoryAsync(
+                lease, categoryCode, categorySnapshotRevision, clock.GetUtcNow().ToUniversalTime(), cancellationToken).ConfigureAwait(false);
+            if (admission.Kind != MarketCategoryInstrumentCategoryAdmissionKind.Acquired)
+            {
+                return new(admission.Kind == MarketCategoryInstrumentCategoryAdmissionKind.Covered, 0, null,
+                    admission.Kind == MarketCategoryInstrumentCategoryAdmissionKind.Contended);
             }
 
             var budgetContext = new MarketCategoryInstrumentRequestBudgetContext(
@@ -306,7 +325,12 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
                 lease.WindowEndUtc,
                 lease.ScheduleRevision,
                 lease.EffectiveUpdatesPerDay,
-                lease.EndpointProfile);
+                lease.EndpointProfile,
+                CategoryCode: categoryCode,
+                CategorySnapshotRevision: categorySnapshotRevision,
+                CategoryAttempt: admission.Attempt,
+                BrokerEnvironmentId: admission.EnvironmentId,
+                CallDeadlineUtc: callDeadline);
             var collectionResult = await instrumentsGateway.CollectCompleteAsync(
                 lease.BrokerEnvironment,
                 categoryCode,
@@ -342,7 +366,8 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
                                 missingOptionalValueCount),
                             lease.Owner,
                             lease.Fence,
-                            lease.WindowEndUtc),
+                            lease.WindowEndUtc,
+                            budgetContext),
                         scheduleToken).ConfigureAwait(false);
                     return new(true, complete.Collection.Metadata.PageNumbersFetched.Count, collectionId);
                 }
@@ -446,7 +471,7 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
             && string.Equals(applied!.EndpointProfile, lease.EndpointProfile, StringComparison.Ordinal);
     }
 
-    private static bool IsSupportedAppliedEnvironment(
+    internal static bool IsSupportedAppliedEnvironment(
         AppliedBrokerEnvironmentContext? context,
         out BrokerEnvironmentKind environment) =>
         Enum.TryParse(context?.Kind, ignoreCase: true, out environment)
@@ -463,7 +488,7 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
             MarketCategoriesRefreshOutcome.Failed { Category: MarketCategoriesFailureCategory.Unavailable or MarketCategoriesFailureCategory.Timeout or MarketCategoriesFailureCategory.Transient } =>
                 new(MarketCategoryInstrumentFailureCategory.Unavailable, true),
             MarketCategoriesRefreshOutcome.Failed { Category: MarketCategoriesFailureCategory.RateLimited } =>
-                new(MarketCategoryInstrumentFailureCategory.RateLimited, false),
+                new(MarketCategoryInstrumentFailureCategory.RateLimited, true),
             MarketCategoriesRefreshOutcome.Failed { Category: MarketCategoriesFailureCategory.AllowanceExceeded } =>
                 new(MarketCategoryInstrumentFailureCategory.AllowanceExceeded, false),
             MarketCategoriesRefreshOutcome.Failed { Category: MarketCategoriesFailureCategory.ScheduleClosed } =>
@@ -475,11 +500,14 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
 
     private static string ToSafeError(MarketCategoryInstrumentFailure failure) => failure.Category switch
     {
-        MarketCategoryInstrumentFailureCategory.Unavailable or MarketCategoryInstrumentFailureCategory.Timeout =>
+        MarketCategoryInstrumentFailureCategory.Unavailable or MarketCategoryInstrumentFailureCategory.Timeout
+            or MarketCategoryInstrumentFailureCategory.RateLimited =>
             "ProviderUnavailable",
         MarketCategoryInstrumentFailureCategory.InvalidCollection or MarketCategoryInstrumentFailureCategory.IncompleteCollection =>
             "InvalidResponse",
-        MarketCategoryInstrumentFailureCategory.AllowanceUnavailable or MarketCategoryInstrumentFailureCategory.AllowanceExceeded or MarketCategoryInstrumentFailureCategory.RateLimited =>
+        MarketCategoryInstrumentFailureCategory.AllowanceUnavailable or MarketCategoryInstrumentFailureCategory.AllowanceZero
+            or MarketCategoryInstrumentFailureCategory.AllowanceExceeded
+            or MarketCategoryInstrumentFailureCategory.AllowanceTooSmall =>
             "BudgetExhausted",
         MarketCategoryInstrumentFailureCategory.ScheduleClosed =>
             "WindowClosed",
@@ -488,7 +516,7 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
         _ => "UnexpectedFailure"
     };
 
-    private static int CountMissingOptionalValues(IReadOnlyList<MarketCategoryInstrument> instruments) =>
+    internal static int CountMissingOptionalValues(IReadOnlyList<MarketCategoryInstrument> instruments) =>
         instruments.Sum(item =>
             (item.InstrumentType is null ? 1 : 0)
             + (item.UnderlyingName is null ? 1 : 0)
@@ -521,5 +549,5 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
     private MarketCategoryInstrumentCycleResult Poll(string status, DateTimeOffset nowUtc, int completed, int failed) =>
         new(status, nowUtc.Add(ConfigurationRecheckInterval), completed, failed);
 
-    private sealed record CategoryOutcome(bool Succeeded, int ProviderPages, Guid? CollectionId);
+    private sealed record CategoryOutcome(bool Succeeded, int ProviderPages, Guid? CollectionId, bool Contended = false);
 }

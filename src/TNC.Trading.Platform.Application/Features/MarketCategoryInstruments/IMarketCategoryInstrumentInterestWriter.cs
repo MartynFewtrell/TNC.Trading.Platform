@@ -2,12 +2,14 @@ using TNC.Trading.Platform.Application.Configuration;
 
 namespace TNC.Trading.Platform.Application.Features.MarketCategoryInstruments;
 
-/// <summary>Writes environment-scoped interest configuration independently of instrument collection.</summary>
+/// <summary>Atomically writes environment-scoped Interest and queues newly selected categories without collecting instruments.</summary>
 internal interface IMarketCategoryInstrumentInterestWriter
 {
     Task<long> SaveAsync(
         BrokerEnvironmentKind appliedBrokerEnvironment,
         IReadOnlyList<MarketCategoryInstrumentInterest> interests,
         long expectedRevision,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        Guid? expectedEnvironmentId = null,
+        string? requestedBy = null);
 }

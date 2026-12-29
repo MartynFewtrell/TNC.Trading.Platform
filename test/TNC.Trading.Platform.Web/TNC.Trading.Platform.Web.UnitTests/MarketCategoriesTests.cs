@@ -7,6 +7,7 @@ namespace TNC.Trading.Platform.Web.UnitTests;
 
 public sealed class MarketCategoriesTests
 {
+    private static readonly Guid EnvironmentId = Guid.Parse("04bc6313-6485-4367-a618-ebff1a0bd70d");
     /// <summary>
     /// Trace: Work Item 4, Viewer market-category presentation.
     /// Verifies: a Viewer can render a saved market-category snapshot and sees the semantic table.
@@ -221,6 +222,7 @@ public sealed class MarketCategoriesTests
         });
         Assert.Equal([HttpMethod.Get, HttpMethod.Get, HttpMethod.Put], context.ApiHandler.Requests.Select(item => item.Method));
         Assert.Contains("\"expectedRevision\":4", context.ApiHandler.Requests[2].Content, StringComparison.Ordinal);
+        Assert.Contains($"\"expectedEnvironmentId\":\"{EnvironmentId}\"", context.ApiHandler.Requests[2].Content, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -272,7 +274,23 @@ public sealed class MarketCategoriesTests
         });
     }
 
-    private static object CreateCategories(string code, bool nonTradeable, bool interested) => new
+    /// <summary>Plan v2 Step 3.2.1: saved waiting status is readable on the list without polling the category.</summary>
+    [Fact]
+    public void Render_WhenCategoryIsWaiting_ShowsSavedReasonUsingOnlyListReads()
+    {
+        using var context = new PlatformComponentTestContext("local-viewer", null,
+            _ => PlatformWebTestData.CreateJsonResponse(HttpStatusCode.OK, CreateCategories("FX", false, false,
+                new { State = "WaitingForAllowance", SafeReason = "AllowanceZero" })),
+            _ => PlatformWebTestData.CreateJsonResponse(HttpStatusCode.OK, CreateCollectionStatus()));
+
+        var cut = context.Render<MarketCategories>();
+
+        cut.WaitForAssertion(() =>
+            Assert.Contains("Check the daily request allowance in Configuration", cut.Find("tbody").TextContent, StringComparison.Ordinal));
+        Assert.Equal([HttpMethod.Get, HttpMethod.Get], context.ApiHandler.Requests.Select(item => item.Method));
+    }
+
+    private static object CreateCategories(string code, bool nonTradeable, bool interested, object? request = null) => new
     {
         Categories = new[]
         {
@@ -284,11 +302,13 @@ public sealed class MarketCategoriesTests
                 LastSuccessfulCollectionAtUtc = (DateTimeOffset?)null,
                 Attempts = 0,
                 CollectionOutcome = (string?)null,
-                SafeFailure = (string?)null
+                SafeFailure = (string?)null,
+                Request = request
             }
         },
         LastRefreshedAtUtc = DateTimeOffset.UtcNow,
         InterestRevision = 4,
+        AppliedEnvironmentId = EnvironmentId,
         AppliedBrokerEnvironment = "Demo",
         DormantInterestedCategories = Array.Empty<string>()
     };

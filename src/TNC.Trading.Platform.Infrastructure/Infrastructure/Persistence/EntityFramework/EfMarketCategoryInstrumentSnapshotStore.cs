@@ -8,13 +8,12 @@ namespace TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework;
 internal sealed class EfMarketCategoryInstrumentSnapshotStore(
     PlatformDbContext dbContext,
     IAppliedBrokerEnvironmentContextResolver? contextResolver = null,
-    TimeProvider? timeProvider = null) :
+    TimeProvider? timeProvider = null,
+    IMarketCategoryInstrumentScheduleGuard? scheduleGuard = null) :
     IMarketCategoryInstrumentSnapshotReader,
     IMarketCategoryInstrumentSnapshotWriter
 {
     private const int MaximumPageSize = 150;
-    private const int MaximumPages = 100;
-    private const int MaximumResults = 15_000;
 
     public async Task<MarketCategoryInstrumentSnapshot> SaveCompleteAsync(
         MarketCategoryInstrumentCollection collection,
@@ -50,15 +49,44 @@ internal sealed class EfMarketCategoryInstrumentSnapshotStore(
             collection.BrokerEnvironment,
             cancellationToken).ConfigureAwait(false);
 
+        var admission = provenance.Admission;
+        var request = admission?.RequestClaim;
+        if (admission is not null && (scheduleGuard is null || admission.IsManualOperation
+            || (request?.BrokerEnvironmentId ?? admission.BrokerEnvironmentId) != environmentId
+            || admission.LeaseOwner != provenance.LeaseOwner || admission.LeaseFence != provenance.LeaseFence
+            || admission.TradingDay != provenance.TradingDay || admission.EffectiveUpdatesPerDay != provenance.EffectiveUpdatesPerDay
+            || admission.CategoryCode != collection.CategoryCode || admission.CategorySnapshotRevision != provenance.CategorySnapshotRevision
+            || admission.AppliedEndpointProfile != provenance.AppliedEndpointProfile
+            || admission.ScheduleWindowEndUtc != provenance.ScheduleWindowEndUtc
+            || (request is not null && (request.Environment != collection.BrokerEnvironment
+                || request.Owner != provenance.LeaseOwner || request.Fence != provenance.LeaseFence
+                || request.CategoryCode != collection.CategoryCode || request.CategorySnapshotRevision != provenance.CategorySnapshotRevision))))
+        {
+            throw new InvalidOperationException("The publication does not match the durable instrument admission.");
+        }
+
         await using var transaction = await dbContext.Database.BeginTransactionAsync(
             System.Data.IsolationLevel.Serializable,
             cancellationToken).ConfigureAwait(false);
         await MarketCategoryInstrumentSqlLock.AcquireAsync(
-            dbContext, $"MarketCategoryInstruments/{environmentId:N}", "Shared", cancellationToken).ConfigureAwait(false);
-        await MarketCategoryInstrumentSqlLock.AcquireAsync(
-            dbContext, $"MarketCategoryInstruments/{environmentId:N}/{collection.CategoryCode}", "Exclusive", cancellationToken).ConfigureAwait(false);
-        await MarketCategoryInstrumentSqlLock.AcquireAsync(
-            dbContext, $"InstrumentCycle/{environmentId:N}/{provenance.TradingDay:yyyyMMdd}/{provenance.ScheduledSlot}", "Exclusive", cancellationToken).ConfigureAwait(false);
+            dbContext, $"MarketCategoryInstruments/{environmentId:N}", "Exclusive", cancellationToken).ConfigureAwait(false);
+        if (admission is not null)
+        {
+            var slot = await GetPublicationSlotAsync(collection.BrokerEnvironment, admission, cancellationToken).ConfigureAwait(false);
+            if (request is null && slot != provenance.ScheduledSlot)
+            {
+                throw new InvalidOperationException("The scheduled publication slot changed.");
+            }
+
+            provenance = provenance with { ScheduledSlot = slot };
+        }
+
+        if (request is null)
+        {
+            await MarketCategoryInstrumentSqlLock.AcquireAsync(dbContext,
+                $"InstrumentCycle/{environmentId:N}/{provenance.TradingDay:yyyyMMdd}/{provenance.ScheduledSlot}",
+                "Exclusive", cancellationToken).ConfigureAwait(false);
+        }
         var categoryExists = await dbContext.MarketCategories
             .AnyAsync(item => item.BrokerEnvironmentId == environmentId && item.Code == collection.CategoryCode, cancellationToken)
             .ConfigureAwait(false);
@@ -75,19 +103,16 @@ internal sealed class EfMarketCategoryInstrumentSnapshotStore(
         {
             throw new InvalidOperationException("The category catalogue changed while instruments were being collected.");
         }
-        var cycle = await dbContext.InstrumentCollectionCycleStates.SingleOrDefaultAsync(
+        var cycle = request is null ? await dbContext.InstrumentCollectionCycleStates.AsNoTracking().SingleOrDefaultAsync(
             item => item.BrokerEnvironmentId == environmentId
                 && item.TradingDay == provenance.TradingDay
                 && item.ScheduledSlot == provenance.ScheduledSlot,
-            cancellationToken).ConfigureAwait(false);
-        var attempt = await dbContext.InstrumentCollectionCategoryAttempts.SingleOrDefaultAsync(
-            item => item.BrokerEnvironmentId == environmentId
-                && item.TradingDay == provenance.TradingDay
-                && item.ScheduledSlot == provenance.ScheduledSlot
-                && item.CategoryCode == collection.CategoryCode,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken).ConfigureAwait(false) : null;
+        var attempt = request is null ? await EfMarketCategoryInstrumentCycleStore
+            .FindCategoryAttemptAsync(dbContext, environmentId, provenance.TradingDay, provenance.ScheduledSlot, collection.CategoryCode,
+                cancellationToken).ConfigureAwait(false) : null;
         var commitTimeUtc = (timeProvider ?? TimeProvider.System).GetUtcNow().ToUniversalTime();
-        if (cycle is null
+        if (request is null && (cycle is null
             || cycle.LeaseOwner != provenance.LeaseOwner
             || cycle.LeaseFence != provenance.LeaseFence
             || cycle.LeaseExpiresAtUtc <= commitTimeUtc
@@ -95,9 +120,17 @@ internal sealed class EfMarketCategoryInstrumentSnapshotStore(
             || cycle.Outcome != "Running"
             || attempt is null
             || attempt.State != "Running"
-            || attempt.LeaseFence != provenance.LeaseFence)
+            || attempt.LeaseFence != provenance.LeaseFence
+            || admission is not null && attempt.Attempts != admission.CategoryAttempt))
         {
             throw new InvalidOperationException("The instrument collection lease or category-slot reservation is stale.");
+        }
+        var claimExpiry = request is null ? cycle?.LeaseExpiresAtUtc
+            : await EfMarketCategoryInstrumentCollectionRequestStore.CurrentCatalogueClaim(dbContext, request, commitTimeUtc)
+                .Select(item => item.LeaseExpiresAtUtc).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        if (claimExpiry is null)
+        {
+            throw new InvalidOperationException("The on-demand collection claim is stale.");
         }
 
         var state = await dbContext.MarketCategoryInstrumentCatalogStates
@@ -127,7 +160,9 @@ internal sealed class EfMarketCategoryInstrumentSnapshotStore(
             ResultCount = collection.Instruments.Count,
             QualityStatus = provenance.DataQualityEvidence.Status.ToString(),
             MissingOptionalValueCount = provenance.DataQualityEvidence.MissingOptionalValueCount,
-            IsComplete = true
+            IsComplete = true,
+            TriggerSource = request is null ? "Scheduled" : "OnDemand",
+            CollectionRequestId = request?.RequestId
         };
         foreach (var instrument in collection.Instruments)
         {
@@ -156,9 +191,13 @@ internal sealed class EfMarketCategoryInstrumentSnapshotStore(
         state.SnapshotVersion = nextVersion;
         state.CollectionId = provenance.RunId;
         state.LastRefreshedAtUtc = provenance.RetrievedAtUtc;
-        attempt.State = "Succeeded";
-        attempt.SafeError = null;
-        attempt.UpdatedAtUtc = commitTimeUtc;
+        if (attempt is not null)
+        {
+            attempt.State = "Succeeded";
+            attempt.SafeError = null;
+            attempt.UpdatedAtUtc = commitTimeUtc;
+        }
+
         await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         var categoryStillPresent = await dbContext.MarketCategories.AsNoTracking()
             .AnyAsync(item => item.BrokerEnvironmentId == environmentId && item.Code == collection.CategoryCode, cancellationToken)
@@ -179,15 +218,75 @@ internal sealed class EfMarketCategoryInstrumentSnapshotStore(
             collection.BrokerEnvironment,
             provenance.AppliedEndpointProfile,
             cancellationToken).ConfigureAwait(false);
+        if (request is not null)
+        {
+            var finalSlot = await GetPublicationSlotAsync(collection.BrokerEnvironment, admission!, cancellationToken).ConfigureAwait(false);
+            if (finalSlot != run.ScheduledSlot)
+            {
+                run.ScheduledSlot = finalSlot;
+                provenance = provenance with { ScheduledSlot = finalSlot };
+                await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            if (await EfMarketCategoryInstrumentCollectionRequestStore.CompleteWithinPublicationAsync(
+                    dbContext, request, run.CollectionId, Clock.GetUtcNow().ToUniversalTime(), cancellationToken).ConfigureAwait(false) != 1)
+            {
+                throw new InvalidOperationException("The on-demand collection lost its claim before publication.");
+            }
+        }
+        else
+        {
+            var now = Clock.GetUtcNow().ToUniversalTime();
+            if (cycle!.LeaseExpiresAtUtc <= now)
+            {
+                throw new InvalidOperationException("The scheduled collection lease expired before publication.");
+            }
+
+            // Only a confirmed snapshot satisfies overlapping work. A live on-demand owner can never be displaced.
+            await EfMarketCategoryInstrumentCollectionRequestStore.ActiveRequests(dbContext, environmentId)
+                .Where(item => item.CategoryCode == collection.CategoryCode
+                    && (item.State != MarketCategoryInstrumentRequestState.Running || item.LeaseExpiresAtUtc <= now))
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(item => item.State, MarketCategoryInstrumentRequestState.Succeeded)
+                    .SetProperty(item => item.ResultCollectionId, run.CollectionId)
+                    .SetProperty(item => item.SafeReason, (string?)null)
+                    .SetProperty(item => item.LeaseOwner, (Guid?)null)
+                    .SetProperty(item => item.LeaseExpiresAtUtc, (DateTimeOffset?)null), cancellationToken).ConfigureAwait(false);
+        }
+
+        if (admission is not null && await GetPublicationSlotAsync(collection.BrokerEnvironment, admission, cancellationToken)
+                .ConfigureAwait(false) != run.ScheduledSlot)
+        {
+            throw new InvalidOperationException("The collection slot changed while committing publication.");
+        }
+
         if (provenance.ScheduleWindowEndUtc is { } finalWindowEnd
             && ((timeProvider ?? TimeProvider.System).GetUtcNow().ToUniversalTime() >= finalWindowEnd
                 || cancellationToken.IsCancellationRequested))
         {
             throw new InvalidOperationException("The Trading window closed before instrument snapshot commit.");
         }
+        if (Clock.GetUtcNow() >= claimExpiry)
+        {
+            throw new InvalidOperationException("The collection lease expired before snapshot commit.");
+        }
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return new(nextVersion, provenance, collection.Instruments);
+    }
+
+    private TimeProvider Clock => timeProvider ?? TimeProvider.System;
+
+    private async Task<int> GetPublicationSlotAsync(BrokerEnvironmentKind environment,
+        MarketCategoryInstrumentRequestBudgetContext admission, CancellationToken token)
+    {
+        if (admission.CallDeadlineUtc is { } deadline && Clock.GetUtcNow() >= deadline)
+        {
+            throw new InvalidOperationException("The collection deadline elapsed before publication.");
+        }
+
+        return await scheduleGuard!.GetActiveSlotAsync(environment, admission, token).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("The instrument collection schedule is no longer active.");
     }
 
     public async Task<MarketCategoryInstrumentSnapshotPage?> ReadPageAsync(
@@ -203,7 +302,7 @@ internal sealed class EfMarketCategoryInstrumentSnapshotStore(
             throw new ArgumentOutOfRangeException(nameof(request), "A valid category, snapshot version and page size between 1 and 100 are required.");
         }
 
-        var environmentId = await EfMarketCategoryInstrumentEnvironmentResolver.ResolveAppliedIdAsync(
+        var environmentId = request.AppliedEnvironmentId ?? await EfMarketCategoryInstrumentEnvironmentResolver.ResolveAppliedIdAsync(
             dbContext,
             contextResolver,
             request.BrokerEnvironment,
@@ -272,13 +371,12 @@ internal sealed class EfMarketCategoryInstrumentSnapshotStore(
             || provenance.LeaseOwner == Guid.Empty
             || provenance.LeaseFence < 1
             || metadata.PageSize is < 1 or > MaximumPageSize
-            || metadata.ProviderTotalPages is < 1 or > MaximumPages
-            || metadata.ProviderTotalResults is < 0 or > MaximumResults
-            || collection.Instruments.Count > MaximumResults
+            || metadata.ProviderTotalPages < 1
+            || metadata.ProviderTotalResults < 0
             || metadata.ProviderTotalPages != metadata.PageNumbersFetched.Count
             || metadata.ProviderTotalResults != collection.Instruments.Count
             || metadata.PageNumbersFetched.Where((page, index) => page != index).Any()
-            || metadata.ProviderTotalPages != Math.Max(1, (int)Math.Ceiling((double)metadata.ProviderTotalResults / metadata.PageSize)))
+            || metadata.ProviderTotalPages != Math.Max(1L, (metadata.ProviderTotalResults + (long)metadata.PageSize - 1) / metadata.PageSize))
         {
             throw new InvalidOperationException("The instrument collection is incomplete or has invalid provenance.");
         }

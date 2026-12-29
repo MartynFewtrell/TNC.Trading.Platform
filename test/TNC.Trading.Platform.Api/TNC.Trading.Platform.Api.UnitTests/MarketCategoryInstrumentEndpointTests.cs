@@ -20,7 +20,7 @@ public sealed class MarketCategoryInstrumentEndpointTests
     /// <summary>
     /// Trace: Market Category Instruments Work Item 5, steps 1-4.
     /// Verifies: saved category and instrument reads use Viewer authorization while interest edits and manual refresh use Operator authorization.
-    /// Expected: all five resource routes are mapped with their least-privilege named policies.
+    /// Expected: all resource routes are mapped with their least-privilege named policies.
     /// Why: accidental route omission or role broadening would expose shared trading configuration or status.
     /// </summary>
     [Fact]
@@ -40,6 +40,7 @@ public sealed class MarketCategoryInstrumentEndpointTests
 
         AssertPolicy(endpoints, "/api/platform/market-categories", PlatformAuthenticationDefaults.Policies.Viewer);
         AssertPolicy(endpoints, "/api/platform/market-categories/{categoryCode}/instruments", PlatformAuthenticationDefaults.Policies.Viewer);
+        AssertPolicy(endpoints, "/api/platform/market-categories/{categoryCode}/instruments/collection", PlatformAuthenticationDefaults.Policies.Operator);
         AssertPolicy(endpoints, "/api/platform/instrument-collection/status", PlatformAuthenticationDefaults.Policies.Viewer);
         AssertPolicy(endpoints, "/api/platform/market-categories/{categoryCode}/interest", PlatformAuthenticationDefaults.Policies.Operator);
         AssertPolicy(endpoints, "/api/platform/market-categories/refresh", PlatformAuthenticationDefaults.Policies.Operator);
@@ -57,6 +58,29 @@ public sealed class MarketCategoryInstrumentEndpointTests
     public void UpdateInterestRequest_ShouldRejectMissingFields_WhenJsonIsDeserialized(string json)
     {
         Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<UpdateMarketCategoryInterestHttpRequest>(json));
+    }
+
+    [Theory]
+    [InlineData("{\"ExpectedEnvironmentId\":\"11111111-2222-3333-4444-555555555555\"}")]
+    [InlineData("{\"Intent\":\"Preview\"}")]
+    public void CollectionRequest_RequiresIntentAndEnvironment(string json) =>
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<MarketCategoryCollectionHttpRequest>(json));
+
+    [Theory]
+    [InlineData("Failed", "Timeout", "Timeout")]
+    [InlineData("Failed", "untrusted diagnostic", "CollectionFailed")]
+    [InlineData("WaitingForAllowance", "AllowanceZero", "AllowanceZero")]
+    [InlineData("Queued", "4", null)]
+    public void SavedRequestMapping_OnlyEmitsWhitelistedCauses(string state, string input, string? expected)
+    {
+        var response = new MarketCategoryInstrumentSavedRequest(Enum.Parse<MarketCategoryInstrumentRequestState>(state),
+            input, null, null).ToResponse();
+
+        Assert.NotNull(response);
+        Assert.Equal(state, response.State);
+        Assert.Equal(expected, response.SafeReason);
+        Assert.False(response.RetryEligible);
+        Assert.Null(response.RetryRequestId);
     }
 
     /// <summary>
