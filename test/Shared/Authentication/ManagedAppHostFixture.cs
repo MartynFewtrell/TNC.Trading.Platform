@@ -1,4 +1,5 @@
 using Aspire.Hosting;
+using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Testing;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
@@ -11,7 +12,8 @@ namespace TNC.Trading.Platform.TestShared.Authentication;
 /// </summary>
 public sealed class ManagedAppHostFixture : IAsyncLifetime
 {
-    private static readonly TimeSpan InitializationTimeout = TimeSpan.FromSeconds(90);
+    // Bounds a cold start of fresh SQL Server and Keycloak containers while other AppHost test projects start concurrently.
+    private static readonly TimeSpan InitializationTimeout = TimeSpan.FromMinutes(5);
     private readonly IReadOnlyDictionary<string, string?> configuration;
     private IDistributedApplicationTestingBuilder? builder;
     private DistributedApplication? application;
@@ -49,16 +51,25 @@ public sealed class ManagedAppHostFixture : IAsyncLifetime
 
         try
         {
-            builder = await DistributedApplicationTestingBuilder
-                .CreateAsync<Projects.TNC_Trading_Platform_AppHost>(
-                    configuration
-                        .Where(setting => setting.Value is not null)
-                        .Select(setting => $"--{setting.Key}={setting.Value}")
-                        .ToArray(),
-                    cancellationToken: token)
-                .ConfigureAwait(false);
-            application = await builder.BuildAsync(token).ConfigureAwait(false);
-            await application.StartAsync(token).ConfigureAwait(false);
+            using (await AppHostStartupLock.AcquireAsync(Projects.TNC_Trading_Platform_AppHost.ProjectPath, token).ConfigureAwait(false))
+            {
+                builder = await DistributedApplicationTestingBuilder
+                    .CreateAsync<Projects.TNC_Trading_Platform_AppHost>(
+                        configuration
+                            .Where(setting => setting.Value is not null)
+                            .Select(setting => $"--{setting.Key}={setting.Value}")
+                            .ToArray(),
+                        cancellationToken: token)
+                    .ConfigureAwait(false);
+                application = await builder.BuildAsync(token).ConfigureAwait(false);
+                await application.StartAsync(token).ConfigureAwait(false);
+
+                // StartAsync can return while Aspire's coordinated project build is still running; the project
+                // resources only leave their pre-launch states after that build completes.
+                await Task.WhenAll(
+                    WaitForResourceLaunchedAsync("api", token),
+                    WaitForResourceLaunchedAsync("web", token)).ConfigureAwait(false);
+            }
 
             await WaitForResourceHealthyAsync("keycloak", token).ConfigureAwait(false);
             await WaitForResourceHealthyAsync("api", token).ConfigureAwait(false);
@@ -292,6 +303,13 @@ public sealed class ManagedAppHostFixture : IAsyncLifetime
                 }
             }).ConfigureAwait(false);
     }
+
+    private Task WaitForResourceLaunchedAsync(string resourceName, CancellationToken cancellationToken) =>
+        application?.ResourceNotifications.WaitForResourceAsync(
+            resourceName,
+            [KnownResourceStates.Running, KnownResourceStates.FailedToStart, KnownResourceStates.Exited, KnownResourceStates.Finished],
+            cancellationToken)
+        ?? throw new InvalidOperationException("The managed AppHost fixture has not been initialized.");
 
     private HttpClient CreateHttpClient(string resourceName, string? endpointName = null)
     {
