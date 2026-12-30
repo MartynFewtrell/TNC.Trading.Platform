@@ -1,6 +1,6 @@
 using Microsoft.Playwright;
 
-namespace TNC.Trading.Platform.Web.E2ETests.Authentication;
+namespace TNC.Trading.Platform.TestShared.Authentication;
 
 internal static class BrowserNavigationRetry
 {

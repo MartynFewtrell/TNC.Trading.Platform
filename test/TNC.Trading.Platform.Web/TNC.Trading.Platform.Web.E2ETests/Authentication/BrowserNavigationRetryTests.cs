@@ -1,4 +1,5 @@
 using Microsoft.Playwright;
+using TNC.Trading.Platform.TestShared.Authentication;
 
 namespace TNC.Trading.Platform.Web.E2ETests.Authentication;
 
