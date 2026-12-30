@@ -193,7 +193,16 @@ jobs:
           pwsh test/TNC.Trading.Platform.Web/TNC.Trading.Platform.Web.FunctionalTests/bin/Release/net10.0/playwright.ps1 install --with-deps chromium
           pwsh test/TNC.Trading.Platform.Web/TNC.Trading.Platform.Web.E2ETests/bin/Release/net10.0/playwright.ps1 install --with-deps chromium
       - name: Run ordinary solution test command
-        run: dotnet test TNC.Trading.Platform.slnx --configuration Release --no-restore --results-directory artifacts/test-results/solution-summary --logger trx
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/test-results/solution-summary
+          ip -ts monitor link address route > artifacts/test-results/solution-summary/network-events.log 2>&1 &
+          network_monitor=$!
+          docker events --filter type=network --filter type=container --format '{{.TimeNano}} {{.Type}} {{.Action}} {{.Actor.ID}}' > artifacts/test-results/solution-summary/docker-events.log 2>&1 &
+          docker_monitor=$!
+          trap 'kill "$network_monitor" "$docker_monitor" 2>/dev/null || true; wait "$network_monitor" "$docker_monitor" 2>/dev/null || true' EXIT
+          dotnet test TNC.Trading.Platform.slnx --configuration Release --no-restore --results-directory artifacts/test-results/solution-summary --logger trx
       - name: Upload summary TRX
         if: always()
         uses: actions/upload-artifact@v4
