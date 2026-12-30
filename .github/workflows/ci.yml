@@ -87,6 +87,10 @@ jobs:
           echo "SSL_CERT_DIR=$SSL_CERT_DIR" >> "$GITHUB_ENV"
           dotnet dev-certs https --trust
           dotnet dev-certs https --check --trust
+      - name: Build functional test project
+        run: dotnet build test/TNC.Trading.Platform.Web/TNC.Trading.Platform.Web.FunctionalTests/TNC.Trading.Platform.Web.FunctionalTests.csproj --configuration Release --no-restore
+      - name: Install Playwright Chromium
+        run: pwsh test/TNC.Trading.Platform.Web/TNC.Trading.Platform.Web.FunctionalTests/bin/Release/net10.0/playwright.ps1 install --with-deps chromium
       - name: Run Docker-backed integration tests
         shell: bash
         run: |
@@ -182,6 +186,12 @@ jobs:
           echo "SSL_CERT_DIR=$SSL_CERT_DIR" >> "$GITHUB_ENV"
           dotnet dev-certs https --trust
           dotnet dev-certs https --check --trust
+      - name: Build solution for browser installation
+        run: dotnet build TNC.Trading.Platform.slnx --configuration Release --no-restore
+      - name: Install Playwright Chromium for functional and browser tests
+        run: |
+          pwsh test/TNC.Trading.Platform.Web/TNC.Trading.Platform.Web.FunctionalTests/bin/Release/net10.0/playwright.ps1 install --with-deps chromium
+          pwsh test/TNC.Trading.Platform.Web/TNC.Trading.Platform.Web.E2ETests/bin/Release/net10.0/playwright.ps1 install --with-deps chromium
       - name: Run ordinary solution test command
         run: dotnet test TNC.Trading.Platform.slnx --configuration Release --no-restore --results-directory artifacts/test-results/solution-summary --logger 'trx;LogFileName=solution-summary.trx'
       - name: Upload summary TRX
