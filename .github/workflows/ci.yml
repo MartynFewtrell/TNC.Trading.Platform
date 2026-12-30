@@ -193,7 +193,7 @@ jobs:
           pwsh test/TNC.Trading.Platform.Web/TNC.Trading.Platform.Web.FunctionalTests/bin/Release/net10.0/playwright.ps1 install --with-deps chromium
           pwsh test/TNC.Trading.Platform.Web/TNC.Trading.Platform.Web.E2ETests/bin/Release/net10.0/playwright.ps1 install --with-deps chromium
       - name: Run ordinary solution test command
-        run: dotnet test TNC.Trading.Platform.slnx --configuration Release --no-restore --results-directory artifacts/test-results/solution-summary --logger 'trx;LogFileName=solution-summary.trx'
+        run: dotnet test TNC.Trading.Platform.slnx --configuration Release --no-restore --results-directory artifacts/test-results/solution-summary --logger trx
       - name: Upload summary TRX
         if: always()
         uses: actions/upload-artifact@v4
