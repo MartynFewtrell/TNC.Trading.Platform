@@ -70,7 +70,7 @@ jobs:
   aspire-integration:
     name: Aspire and service integration tests
     needs: fast-tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -124,7 +124,7 @@ jobs:
   browser-keycloak:
     name: Browser and real-Keycloak tests
     needs: aspire-integration
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -169,7 +169,7 @@ jobs:
   solution-summary:
     name: Solution test summary
     needs: browser-keycloak
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
