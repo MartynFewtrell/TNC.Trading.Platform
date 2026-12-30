@@ -326,29 +326,43 @@ public sealed class ManagedAppHostFixture : IAsyncLifetime
 
     private static async Task WaitForApiReadinessAsync(HttpClient httpClient, CancellationToken cancellationToken)
     {
-        while (!cancellationToken.IsCancellationRequested)
+        HttpStatusCode? lastStatusCode = null;
+        Exception? lastError = null;
+        try
         {
-            try
+            while (true)
             {
-                using var readinessResponse = await httpClient.GetAsync("/health/ready", cancellationToken).ConfigureAwait(false);
-                if (readinessResponse.StatusCode == HttpStatusCode.OK)
+                try
                 {
-                    return;
+                    using var readinessResponse = await httpClient.GetAsync("/health/ready", cancellationToken).ConfigureAwait(false);
+                    lastStatusCode = readinessResponse.StatusCode;
+                    lastError = null;
+                    if (lastStatusCode == HttpStatusCode.OK)
+                    {
+                        return;
+                    }
                 }
-            }
-            catch (HttpRequestException) when (!cancellationToken.IsCancellationRequested)
-            {
-            }
-            catch (IOException) when (!cancellationToken.IsCancellationRequested)
-            {
-            }
-            catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-            }
+                catch (HttpRequestException exception) when (!cancellationToken.IsCancellationRequested)
+                {
+                    lastError = exception;
+                }
+                catch (IOException exception) when (!cancellationToken.IsCancellationRequested)
+                {
+                    lastError = exception;
+                }
+                catch (TaskCanceledException exception) when (!cancellationToken.IsCancellationRequested)
+                {
+                    lastError = exception;
+                }
 
-            await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+            }
         }
-
-        throw new TimeoutException("The AppHost API did not become ready within the initialization timeout.");
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"The AppHost API did not become ready within the initialization timeout. Last HTTP status: {lastStatusCode?.ToString() ?? "none"}.",
+                lastError);
+        }
     }
 }
