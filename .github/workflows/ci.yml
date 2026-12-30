@@ -78,6 +78,8 @@ jobs:
           dotnet-version: 10.0.302
       - name: Restore
         run: dotnet restore TNC.Trading.Platform.slnx
+      - name: Install EF migration tooling
+        run: dotnet tool install --global dotnet-ef --version 10.0.15
       - name: Run Docker-backed integration tests
         shell: bash
         run: |
@@ -157,6 +159,8 @@ jobs:
           dotnet-version: 10.0.302
       - name: Restore
         run: dotnet restore TNC.Trading.Platform.slnx
+      - name: Install EF migration tooling
+        run: dotnet tool install --global dotnet-ef --version 10.0.15
       - name: Run ordinary solution test command
         run: dotnet test TNC.Trading.Platform.slnx --configuration Release --no-restore --results-directory artifacts/test-results/solution-summary --logger 'trx;LogFileName=solution-summary.trx'
       - name: Upload summary TRX

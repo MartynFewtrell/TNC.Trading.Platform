@@ -9,3 +9,4 @@
 - Record explicit routine-or-complex tier intent in agent metadata or the central tier registry when only one approved model identifier is available.
 - Clean Architecture adoption is defined by responsibility ownership and dependency direction, not by project names, project count, or canonical folders.
 - Aspire test fixtures must own named resources, bounded readiness, randomized endpoints, scoped configuration, and asynchronous disposal. Socket/listener scans, dashboard endpoint assumptions, fixed-port leases, arbitrary Docker discovery, and global overrides indicate an invalid test boundary.
+- Each CI job must provision the CLI tools its tests invoke; solution restore does not install `dotnet-ef`, and tool installations do not carry across job runners.
