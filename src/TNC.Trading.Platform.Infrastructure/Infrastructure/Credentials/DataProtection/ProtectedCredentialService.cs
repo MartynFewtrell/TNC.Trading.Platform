@@ -57,7 +57,7 @@ internal sealed class ProtectedCredentialService(
 
     private async Task<CredentialPresence> GetPresenceByCatalogEnvironmentAsync(Guid brokerEnvironmentId, CancellationToken cancellationToken)
     {
-        var entities = await dbContext.ProtectedCredentials
+        var entities = await dbContext.ProtectedCredentials.AsNoTracking()
             .Where(item => item.BrokerEnvironmentId == brokerEnvironmentId)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);

@@ -29,7 +29,8 @@ The Blazor UI talks to the API over service discovery using the internal `https+
 | `POST` | `/api/platform/broker-environments/{id}/retire` | Retire and purge a catalog record (Administrator). |
 | `GET` | `/api/platform/configuration` | Current redacted schedule/profile configuration for operator-capable users. |
 | `PUT` | `/api/platform/configuration` | Update schedule, retry, notification, and instrument-collection settings; platform identity is not mutable here. |
-| `GET` | `/api/platform/market-categories` | Read the saved applied-environment category catalogue, shared interest, and latest collection status (Viewer). |
+| `GET` | `/api/platform/market-categories` | Read the saved applied-environment catalogue, shared interest, and saved collection and first-load status (Viewer). |
+| `POST` | `/api/platform/market-categories/initial-catalogue` | Queue the first catalogue download for the applied environment (Operator or Administrator); explicit retry requires the Operator role. Never calls IG. |
 | `POST` | `/api/platform/market-categories/refresh` | Refresh the saved category catalogue inside the active schedule and allowance (Operator). |
 | `GET` | `/api/platform/market-categories/{categoryCode}/instruments?pageSize=50&cursor={opaque}` | Read one page from the versioned saved instrument snapshot and saved request status (Viewer). |
 | `POST` | `/api/platform/market-categories/{categoryCode}/instruments/collection` | Queue a one-off preview or explicitly retry a failed collection; never calls IG (Operator). |
@@ -90,6 +91,47 @@ schedule-gated Operator category refresh. Category reads include
 interest and latest collection status, and dormant interested category codes.
 New categories are not selected by default. `GET` performs no IG request and
 writes nothing.
+
+### First catalogue download
+
+When no catalogue has been saved, `GET /api/platform/market-categories`
+includes `initialCatalogue` when a request exists. It contains `requestId`,
+`state`, `updatedAtUtc`, an optional `nextWindowOpeningUtc`, safe
+`failureDetail` and `safeReason` when applicable, and `retryEligible`.
+States are `Queued`, `Running`, `WaitingForWindow`,
+`WaitingForAllowance`, `WaitingForSetup`, `Failed`, and `Completed`. An
+Operator or Administrator also gets `initialCatalogueSetupReady` when
+opening an empty environment without a request or with a failed request.
+This flag describes credential and allowance configuration, not remaining
+budget. A saved snapshot, including a saved empty catalogue, takes precedence
+over first-load state.
+
+Send `{"expectedEnvironmentId":"<appliedEnvironmentId>","retry":false}` to
+`POST /api/platform/market-categories/initial-catalogue` as an Operator or
+Administrator. A `200 OK` response contains `outcome` and optional saved
+`status`. `Accepted` can return a new request or an existing one, including
+an existing `Failed` state. It does not mean a download was queued or that
+a failed request restarted. The other outcomes are `SnapshotAlreadySaved`,
+`SetupRequired`, and `RetryNotAvailable`. The POST only checks or records
+local admission; use the saved state on GET to monitor actual progress.
+
+To retry, an Operator sends `retry: true` with the same applied
+`expectedEnvironmentId` and a positive `failedRequestId` copied from
+`initialCatalogue.requestId` on the failed, retry-eligible status. An
+Administrator without the Operator role cannot retry. If the target is
+stale or no longer eligible, `200 OK` with `RetryNotAvailable` means no
+new attempt was started. Read GET again to show the current status or
+snapshot; do not automatically retry a different request.
+
+A missing or empty environment ID or an invalid retry/ID combination
+returns `400`. Omit `failedRequestId` on a normal trigger. An unavailable or
+changed applied environment returns `409`. Unauthenticated callers receive
+`401`; callers without the required authority receive `403`. If initial
+catalogue admission is temporarily unavailable, the endpoint returns a safe
+`503` Problem Details response without internal diagnostics. See
+[initial catalogue runtime behavior](runtime-behavior.md#initial-catalogue-collection).
+
+### Saved instruments and collection requests
 
 Category list items, instrument page responses, and collection command
 responses add these optional fields; existing fields are unchanged:

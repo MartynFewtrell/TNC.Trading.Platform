@@ -194,17 +194,53 @@ public sealed class IgMarketCategoriesGatewayTests
 
         var failure = Assert.IsType<MarketCategoriesGatewayResult.Failed>(result);
         Assert.Equal(MarketCategoriesFailureCategory.AllowanceExceeded, failure.Category);
+        Assert.Null(failure.Setup);
         Assert.Equal(2, budget.Reservations);
         Assert.Single(handler.Requests);
+    }
+
+    // WI2: missing configured allowance is distinguishable from spent allowance and blocks HTTP IO.
+    [Theory]
+    [InlineData("AllowanceUnavailable")]
+    [InlineData("AllowanceZero")]
+    public async Task GetAsync_ShouldRetainSetupCause_WhenScheduledReservationHasNoConfiguredAllowance(string reason)
+    {
+        var handler = new SequencedHandler();
+        var budget = new FakeRequestBudget(scheduledDenial: Enum.Parse<MarketCategoryInstrumentFailureCategory>(reason));
+
+        var result = await CreateGateway(handler, budget).GetAsync(BudgetContext(), CancellationToken.None);
+
+        var failure = Assert.IsType<MarketCategoriesGatewayResult.Failed>(result);
+        Assert.Equal(MarketCategoriesFailureCategory.AllowanceExceeded, failure.Category);
+        Assert.Equal(reason, failure.Setup?.ToString());
+        Assert.Empty(handler.Requests);
+    }
+
+    // WI2: only the scheduled missing-credentials branch carries this setup cause; no call is reserved or sent.
+    [Fact]
+    public async Task GetAsync_ShouldRetainSetupCause_WhenScheduledCredentialsAreMissing()
+    {
+        var handler = new SequencedHandler();
+        var budget = new FakeRequestBudget();
+        var gateway = CreateGateway(handler, budget, new FakeProtectedCredentialService { MissingCredentials = true });
+
+        var result = await gateway.GetAsync(BudgetContext(), CancellationToken.None);
+
+        var failure = Assert.IsType<MarketCategoriesGatewayResult.Failed>(result);
+        Assert.Equal(MarketCategoriesFailureCategory.UnsupportedEnvironment, failure.Category);
+        Assert.Equal(MarketCategoryPrerequisiteSetup.MissingCredentials, failure.Setup);
+        Assert.Equal(0, budget.Reservations);
+        Assert.Empty(handler.Requests);
     }
 
     private static IgMarketCategoriesGateway CreateGateway(HttpMessageHandler handler) =>
         CreateGateway(handler, new FakeRequestBudget());
 
-    private static IgMarketCategoriesGateway CreateGateway(HttpMessageHandler handler, FakeRequestBudget budget) =>
+    private static IgMarketCategoriesGateway CreateGateway(
+        HttpMessageHandler handler, FakeRequestBudget budget, FakeProtectedCredentialService? credentialService = null) =>
         new(
             new HttpClient(handler),
-            new FakeProtectedCredentialService(),
+            credentialService ?? new FakeProtectedCredentialService(),
             new FakeContextResolver(new(Guid.NewGuid(), "IG", "Demo", "Active", "Available", "IgDemo", true, true)),
             budget,
             new IgProviderRequestThrottle(TimeSpan.Zero));
@@ -231,17 +267,20 @@ public sealed class IgMarketCategoriesGatewayTests
 
     private sealed class FakeProtectedCredentialService : IProtectedCredentialService
     {
+        public bool MissingCredentials { get; init; }
         public int CatalogCredentialReads { get; private set; }
         public Task<CredentialPresence> GetPresenceAsync(BrokerEnvironmentKind brokerEnvironment, CancellationToken cancellationToken) => Task.FromResult(new CredentialPresence(true, true, true));
         public Task<IgCredentials> GetCredentialsAsync(BrokerEnvironmentKind brokerEnvironment, CancellationToken cancellationToken) => Task.FromResult(new IgCredentials("api-key", "identifier", "password-secret"));
         public Task<IgCredentials> GetCredentialsAsync(Guid brokerEnvironmentId, CancellationToken cancellationToken)
         {
             CatalogCredentialReads++;
-            return Task.FromResult(new IgCredentials("api-key", "identifier", "password-secret"));
+            return Task.FromResult(new IgCredentials(MissingCredentials ? string.Empty : "api-key", "identifier", "password-secret"));
         }
     }
 
-    private sealed class FakeRequestBudget(Func<int, bool>? allowReservation = null) : IMarketCategoryInstrumentRequestBudget
+    private sealed class FakeRequestBudget(
+        Func<int, bool>? allowReservation = null,
+        MarketCategoryInstrumentFailureCategory? scheduledDenial = null) : IMarketCategoryInstrumentRequestBudget
     {
         private readonly Func<int, bool> reserve = allowReservation ?? (_ => true);
         public int Reservations { get; private set; }
@@ -253,6 +292,11 @@ public sealed class IgMarketCategoriesGatewayTests
 
         public Task<bool> TryReserveAsync(BrokerEnvironmentKind environment, MarketCategoryInstrumentRequestBudgetContext context, CancellationToken cancellationToken) =>
             Task.FromResult(reserve(++Reservations));
+
+        public Task<MarketCategoryInstrumentFailureCategory?> ReserveScheduledCatalogueCallAsync(
+            BrokerEnvironmentKind environment, MarketCategoryInstrumentRequestBudgetContext context, CancellationToken cancellationToken) =>
+            Task.FromResult(scheduledDenial ?? (reserve(++Reservations) ? (MarketCategoryInstrumentFailureCategory?)null
+                : MarketCategoryInstrumentFailureCategory.AllowanceExceeded));
     }
 
     private sealed class FakeContextResolver(AppliedBrokerEnvironmentContext? context) : IAppliedBrokerEnvironmentContextResolver

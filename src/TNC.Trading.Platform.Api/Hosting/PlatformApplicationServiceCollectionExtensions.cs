@@ -56,6 +56,9 @@ internal static class PlatformApplicationServiceCollectionExtensions
         services.AddScoped<GetMarketCategoriesHandler>();
         services.AddScoped<GetMarketCategoriesWithInterestHandler>();
         services.AddScoped<RefreshMarketCategoriesHandler>();
+        services.AddScoped<InitialMarketCatalogueSetup>();
+        services.AddScoped<RequestInitialMarketCatalogueHandler>();
+        services.AddScoped<IInitialMarketCatalogueRequestProcessor, InitialMarketCatalogueRequestProcessor>();
         services.AddScoped<RefreshMarketCategoriesManuallyHandler>();
         services.AddScoped<GetMarketCategoryInstrumentPageHandler>();
         services.AddScoped<RequestMarketCategoryInstrumentCollectionHandler>();

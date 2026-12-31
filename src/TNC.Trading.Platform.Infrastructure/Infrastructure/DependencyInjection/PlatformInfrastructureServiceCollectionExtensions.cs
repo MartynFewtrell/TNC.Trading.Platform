@@ -109,6 +109,7 @@ internal static class PlatformInfrastructureServiceCollectionExtensions
         services.AddScoped<IAccountPreferencesReconciliationLease, SqlAccountPreferencesReconciliationLease>();
         services.AddScoped<IAccountDetailsRefreshLease, SqlAccountDetailsRefreshLease>();
         services.AddScoped<IMarketCategorySnapshotStore, EfMarketCategorySnapshotStore>();
+        services.AddScoped<IInitialMarketCatalogueRequestStore, EfInitialMarketCatalogueRequestStore>();
         services.AddScoped<EfMarketCategoryInstrumentSnapshotStore>();
         services.AddScoped<TNC.Trading.Platform.Application.Features.MarketCategoryInstruments.IMarketCategoryInstrumentSnapshotReader>(
             provider => provider.GetRequiredService<EfMarketCategoryInstrumentSnapshotStore>());

@@ -8,7 +8,7 @@ using TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework;
 
 #nullable disable
 
-namespace TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Migrations
+namespace TNC.Trading.Platform.Infrastructure.Infrastructure.Persistence.EntityFramework.Migrations
 {
     [DbContext(typeof(PlatformDbContext))]
     partial class PlatformDbContextModelSnapshot : ModelSnapshot
@@ -1034,6 +1034,57 @@ namespace TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Migrat
                         .HasFilter("[BrokerEnvironmentId] IS NOT NULL");
 
                     b.ToTable("IgProofData");
+                });
+
+            modelBuilder.Entity("TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities.InitialMarketCatalogueRequestEntity", b =>
+                {
+                    b.Property<long>("RequestId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<long>("RequestId"));
+
+                    b.Property<Guid>("BrokerEnvironmentId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("Failure")
+                        .HasMaxLength(32)
+                        .HasColumnType("nvarchar(32)");
+
+                    b.Property<DateTimeOffset?>("LeaseExpiresAtUtc")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<Guid?>("LeaseFence")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset?>("NextWindowOpeningUtc")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<DateTimeOffset>("RequestedAtUtc")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("State")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("nvarchar(32)");
+
+                    b.Property<DateTimeOffset>("UpdatedAtUtc")
+                        .HasColumnType("datetimeoffset");
+
+                    b.HasKey("RequestId");
+
+                    b.HasIndex("BrokerEnvironmentId")
+                        .IsUnique()
+                        .HasFilter("[State] IN (N'Queued', N'WaitingForWindow', N'WaitingForAllowance', N'WaitingForSetup', N'Running')");
+
+                    b.HasIndex("BrokerEnvironmentId", "RequestId");
+
+                    b.ToTable("InitialMarketCatalogueRequests", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_InitialMarketCatalogueRequests_Lease", "([LeaseFence] IS NULL AND [LeaseExpiresAtUtc] IS NULL) OR ([LeaseFence] IS NOT NULL AND [LeaseExpiresAtUtc] IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_InitialMarketCatalogueRequests_State", "[State] IN (N'Queued', N'WaitingForWindow', N'WaitingForAllowance', N'WaitingForSetup', N'Running') OR [State] IN (N'Completed', N'Failed')");
+                        });
                 });
 
             modelBuilder.Entity("TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities.InstrumentCollectionCategoryAttemptEntity", b =>
@@ -2122,6 +2173,15 @@ namespace TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Migrat
                 });
 
             modelBuilder.Entity("TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities.IgProofDataEntity", b =>
+                {
+                    b.HasOne("TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities.BrokerEnvironmentEntity", null)
+                        .WithMany()
+                        .HasForeignKey("BrokerEnvironmentId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities.InitialMarketCatalogueRequestEntity", b =>
                 {
                     b.HasOne("TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities.BrokerEnvironmentEntity", null)
                         .WithMany()

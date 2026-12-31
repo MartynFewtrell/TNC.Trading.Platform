@@ -92,6 +92,129 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
         Assert.Equal("B-EPIC", harness.SnapshotEpic("B"));
     }
 
+    // WI2: stable setup pauses spend no attempts, and saving setup permits just one run of the same slot.
+    [Theory]
+    [InlineData(false, 20, "MissingCredentials")]
+    [InlineData(true, null, "AllowanceUnavailable")]
+    [InlineData(true, 0, "AllowanceZero")]
+    public async Task ExecuteDueCycleAsync_ShouldResumeSameSlotOnce_WhenSetupBecomesValid(
+        bool credentialsReady, int? allowance, string reason)
+    {
+        var harness = new CycleHarness();
+        harness.ConfigureSetup(credentialsReady, allowance);
+
+        for (var tick = 0; tick < 4; tick++)
+        {
+            await harness.ExecuteAsync(CancellationToken.None);
+            Assert.Equal($"WaitingForSetup:{reason}", harness.Status);
+            Assert.Equal(harness.Now.AddSeconds(30), harness.NextWakeUpUtc);
+            Assert.Null(harness.CycleOutcome);
+            harness.AdvanceTo(harness.NextWakeUpUtc);
+        }
+
+        Assert.Equal(0, harness.PrerequisiteAttempts);
+        Assert.Equal(0, harness.CatalogueCalls);
+        harness.ConfigureSetup(true, 20);
+
+        await harness.ExecuteAsync(CancellationToken.None);
+        Assert.Equal("Completed", harness.CycleOutcome);
+        Assert.Equal(2, harness.PublishedCategories);
+        await harness.ExecuteAsync(CancellationToken.None);
+        Assert.Equal("SlotAlreadyObserved", harness.Status);
+        Assert.Equal(1, harness.PrerequisiteAttempts);
+        Assert.Equal(1, harness.CatalogueCalls);
+        Assert.Equal(2, harness.PublishedCategories);
+    }
+
+    // WI2: true environment conflicts and ordinary spent allowance are not missing setup.
+    [Theory]
+    [InlineData(MarketCategoriesFailureCategory.UnsupportedEnvironment, "Conflict")]
+    [InlineData(MarketCategoriesFailureCategory.AllowanceExceeded, "BudgetExhausted")]
+    public async Task ExecuteDueCycleAsync_ShouldNotReopenSlot_WhenFailureIsNotMissingSetup(
+        MarketCategoriesFailureCategory category, string safeReason)
+    {
+        var harness = new CycleHarness();
+        harness.ConfigureCatalogueFailure(category);
+
+        await harness.ExecuteAsync(CancellationToken.None);
+        Assert.Equal("CategoryPrerequisiteFailed", harness.Status);
+        Assert.Equal("Failed", harness.CycleOutcome);
+        Assert.Equal(safeReason, harness.PrerequisiteError);
+        Assert.Equal(new DateTimeOffset(2026, 9, 29, 9, 0, 0, TimeSpan.Zero), harness.NextWakeUpUtc);
+        await harness.ExecuteAsync(CancellationToken.None);
+        Assert.Equal("SlotAlreadyObserved", harness.Status);
+        Assert.Equal(1, harness.CatalogueCalls);
+        Assert.Equal(0, harness.PublishedCategories);
+    }
+
+    // WI2: a setup change between preflight and the guarded call retains the cause and can resume.
+    [Theory]
+    [InlineData("MissingCredentials")]
+    [InlineData("AllowanceUnavailable")]
+    [InlineData("AllowanceZero")]
+    public async Task ExecuteDueCycleAsync_ShouldRecordPending_WhenSetupChangesAfterPreflight(string reason)
+    {
+        var harness = new CycleHarness();
+        harness.ConfigureLateSetupFailure(reason);
+        await harness.ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal($"WaitingForSetup:{reason}", harness.Status);
+        Assert.Equal("Pending", harness.CycleOutcome);
+        Assert.Equal(reason, harness.PrerequisiteError);
+        Assert.Equal(1, harness.PrerequisiteAttempts);
+        Assert.Equal(0, harness.PublishedCategories);
+
+        harness.AdvanceTo(harness.NextWakeUpUtc);
+        harness.ClearCatalogueFailure();
+        await harness.ExecuteAsync(CancellationToken.None);
+        Assert.Equal("Completed", harness.CycleOutcome);
+        Assert.Equal(2, harness.PrerequisiteAttempts);
+        Assert.Equal(2, harness.CatalogueCalls);
+    }
+
+    // WI2: a setup wait does not reset attempts or give transient failures more than three attempts total.
+    [Fact]
+    public async Task ExecuteDueCycleAsync_ShouldKeepAttemptLimit_WhenSetupWaitPrecedesTransientFailures()
+    {
+        var harness = new CycleHarness();
+        harness.ConfigureLateSetupFailure("AllowanceZero");
+        await harness.ExecuteAsync(CancellationToken.None);
+        harness.AdvanceTo(harness.NextWakeUpUtc);
+        harness.ConfigureCatalogueFailure(MarketCategoriesFailureCategory.Timeout);
+
+        await harness.ExecuteAsync(CancellationToken.None);
+        Assert.Equal("Failed", harness.CycleOutcome);
+        Assert.Equal(3, harness.PrerequisiteAttempts);
+        Assert.Equal(3, harness.CatalogueCalls);
+
+        harness.ClearCatalogueFailure();
+        await harness.ExecuteAsync(CancellationToken.None);
+        Assert.Equal("SlotAlreadyObserved", harness.Status);
+        Assert.Equal(3, harness.CatalogueCalls);
+        Assert.Equal(0, harness.PublishedCategories);
+    }
+
+    // WI2: racing setup changes cannot create a fourth attempt even though none of the denials observed the slot.
+    [Fact]
+    public async Task ExecuteDueCycleAsync_ShouldStopAtAttemptLimit_WhenSetupChangesOnEveryAttempt()
+    {
+        var harness = new CycleHarness();
+        harness.ConfigureLateSetupFailure("MissingCredentials");
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            await harness.ExecuteAsync(CancellationToken.None);
+            Assert.Equal("Pending", harness.CycleOutcome);
+            harness.AdvanceTo(harness.NextWakeUpUtc);
+        }
+
+        harness.ClearCatalogueFailure();
+        await harness.ExecuteAsync(CancellationToken.None);
+        Assert.Equal("Failed", harness.CycleOutcome);
+        Assert.Equal(3, harness.PrerequisiteAttempts);
+        Assert.Equal(3, harness.CatalogueCalls);
+        Assert.Equal(0, harness.PublishedCategories);
+    }
+
     private static MarketCategoryInstrumentCollection CreateCollection(string categoryCode)
     {
         var instrument = CreateInstrument($"{categoryCode}-EPIC");
@@ -153,6 +276,7 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
         private readonly FakeEnvironmentResolver environmentResolver = new();
         private readonly FakeMarketCategoriesGateway categoryGateway = new();
         private readonly FakeScheduleGuard scheduleGuard;
+        private readonly FakeFrequencyReader frequencyReader = new();
 
         private FakeClock Clock { get; } = new(new DateTimeOffset(2026, 9, 28, 10, 0, 0, TimeSpan.Zero));
         private FakeCycleStore CycleStore { get; } = new();
@@ -165,6 +289,11 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
         public int FailedCategories { get; private set; }
         public int PublishedCategories => Writer.WritesCount;
         public string? CycleOutcome => CycleStore.LastCycleOutcome;
+        public string? PrerequisiteError => CycleStore.PrerequisiteError;
+        public int PrerequisiteAttempts => CycleStore.PrerequisiteAttempts;
+        public int CatalogueCalls => categoryGateway.Calls;
+        public DateTimeOffset Now => Clock.Now;
+        public DateTimeOffset NextWakeUpUtc { get; private set; }
 
         public CycleHarness()
         {
@@ -186,6 +315,39 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
 
         public Task ConfigureBlockingCollection() => Gateway.ConfigureBlockUntilCancelled();
 
+        public void AdvanceTo(DateTimeOffset instant) => Clock.AdvanceTo(instant);
+
+        public void ConfigureFrequency(int updatesPerDay) => frequencyReader.UpdatesPerDay = updatesPerDay;
+
+        public void ConfigureSetup(bool credentialsReady, int? allowance)
+        {
+            configurationStore.CredentialsReady = credentialsReady;
+            frequencyReader.Allowance = allowance;
+        }
+
+        public void ConfigureCatalogueFailure(MarketCategoriesFailureCategory category) => categoryGateway.Failure = new(category, "Test failure");
+
+        public void ConfigureLateSetupFailure(string reason)
+        {
+            var setup = Enum.Parse<MarketCategoryPrerequisiteSetup>(reason);
+            categoryGateway.Failure = new(
+                setup == MarketCategoryPrerequisiteSetup.MissingCredentials
+                    ? MarketCategoriesFailureCategory.UnsupportedEnvironment : MarketCategoriesFailureCategory.AllowanceExceeded,
+                "Test setup failure") { Setup = setup };
+        }
+
+        public void ClearCatalogueFailure() => categoryGateway.Failure = null;
+
+        internal Task<GetMarketCategoryInstrumentStatusResponse> ReadStatusAsync(
+            string? outcome = null, int? slot = null, string? safeError = null)
+        {
+            var gate = new TradingScheduleGate();
+            return new GetMarketCategoryInstrumentStatusHandler(
+                environmentResolver, new(configurationStore), frequencyReader, CycleStore,
+                new FakeStatusReader(outcome, slot, safeError), gate, new(gate, Clock), Clock)
+                .HandleAsync(new(), CancellationToken.None);
+        }
+
         private MarketCategoryInstrumentCycleCoordinator CreateCoordinator()
         {
             var configurationService = new PlatformConfigurationService(configurationStore);
@@ -196,7 +358,7 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
             return new(
                 configurationService,
                 environmentResolver,
-                new FakeFrequencyReader(),
+                frequencyReader,
                 InterestReader,
                 CycleStore,
                 CategorySnapshotStore,
@@ -217,10 +379,16 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
             Status = result.Status;
             CompletedCategories = result.CompletedCategories;
             FailedCategories = result.FailedCategories;
+            NextWakeUpUtc = result.NextWakeUpUtc;
         }
 
         private sealed class FakeConfigurationStore(TradingScheduleConfiguration schedule) : IPlatformConfigurationStore
         {
+            public bool CredentialsReady { get; set; } = true;
+
+            public Task<TradingScheduleConfiguration> ReadTradingScheduleAsync(CancellationToken cancellationToken) =>
+                Task.FromResult(schedule);
+
             Task<PlatformConfigurationSnapshot> IPlatformConfigurationStore.ApplyStartupConfigurationAsync(CancellationToken cancellationToken) =>
                 Task.FromResult(CreateSnapshot());
 
@@ -240,10 +408,10 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
                     schedule,
                     new(1, 1, 2, 10, 60),
                     new("Recorded", null),
-                    new(true, true, true),
+                    new(CredentialsReady, true, true),
                     false,
                     true,
-                    DateTimeOffset.UtcNow,
+                    DateTimeOffset.UnixEpoch,
                     false);
         }
 
@@ -268,10 +436,22 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
 
         private sealed class FakeFrequencyReader : IMarketCategoryInstrumentFrequencyReader
         {
+            public int? Allowance { get; set; } = 20;
+            public int UpdatesPerDay { get; set; } = 1;
+
             Task<MarketCategoryInstrumentFrequency> IMarketCategoryInstrumentFrequencyReader.ReadAsync(
                 BrokerEnvironmentKind appliedBrokerEnvironment,
                 CancellationToken cancellationToken) =>
-                Task.FromResult(new MarketCategoryInstrumentFrequency(1, null, null, 20));
+                Task.FromResult(new MarketCategoryInstrumentFrequency(UpdatesPerDay, null, null, Allowance));
+        }
+
+        private sealed class FakeStatusReader(string? outcome, int? slot, string? safeError) : IMarketCategoryInstrumentStatusReader
+        {
+            public Task<MarketCategoryInstrumentCollectionStatus> ReadAsync(
+                BrokerEnvironmentKind appliedBrokerEnvironment, DateOnly tradingDay, CancellationToken cancellationToken) =>
+                Task.FromResult(new MarketCategoryInstrumentCollectionStatus(
+                    appliedBrokerEnvironment, tradingDay, null, slot, outcome,
+                    outcome == "Pending" ? "Pending" : null, safeError, 0, 20, []));
         }
 
         private sealed class FakeInterestReader : IMarketCategoryInstrumentInterestReader
@@ -285,15 +465,21 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
 
         private sealed class FakeMarketCategoriesGateway : IMarketCategoriesGateway
         {
+            public MarketCategoriesGatewayResult.Failed? Failure { get; set; }
+            public int Calls { get; private set; }
+
             Task<MarketCategoriesGatewayResult> IMarketCategoriesGateway.GetAsync(CancellationToken cancellationToken) =>
                 Task.FromResult<MarketCategoriesGatewayResult>(
                     new MarketCategoriesGatewayResult.Succeeded([new("A", false), new("B", false)]));
 
             Task<MarketCategoriesGatewayResult> IMarketCategoriesGateway.GetAsync(
                 MarketCategoryInstrumentRequestBudgetContext requestBudgetContext,
-                CancellationToken cancellationToken) =>
-                Task.FromResult<MarketCategoriesGatewayResult>(
-                    new MarketCategoriesGatewayResult.Succeeded([new("A", false), new("B", false)]));
+                CancellationToken cancellationToken)
+            {
+                Calls++;
+                return Task.FromResult<MarketCategoriesGatewayResult>(
+                    Failure is { } failed ? failed : new MarketCategoriesGatewayResult.Succeeded([new("A", false), new("B", false)]));
+            }
         }
 
         private sealed class FakeCategorySnapshotStore : IMarketCategorySnapshotStore
@@ -343,17 +529,29 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
 
             public Dictionary<string, int> CategoryAttempts { get; } = new(StringComparer.Ordinal);
             public string? LastCycleOutcome { get; private set; }
+            public string? PrerequisiteError { get; private set; }
+            public int PrerequisiteAttempts { get; private set; }
+            private MarketCategoryInstrumentCycleLease? latestLease;
 
             Task<MarketCategoryInstrumentSlotProgress?> IMarketCategoryInstrumentCycleStore.GetLatestProgressAsync(
                 BrokerEnvironmentKind environment,
                 CancellationToken cancellationToken) =>
-                Task.FromResult<MarketCategoryInstrumentSlotProgress?>(null);
+                Task.FromResult<MarketCategoryInstrumentSlotProgress?>(
+                    latestLease is { } lease && LastCycleOutcome is ("Completed" or "Failed" or "Idle" or "Skipped")
+                        ? new(lease.TradingDay, lease.ScheduledSlot, lease.EffectiveUpdatesPerDay,
+                            lease.ScheduleRevision.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                        : null);
 
             Task<long?> IMarketCategoryInstrumentCycleStore.TryAcquireLeaseAsync(
                 MarketCategoryInstrumentCycleLease lease,
                 DateTimeOffset nowUtc,
                 TimeSpan leaseDuration,
-                CancellationToken cancellationToken) => Task.FromResult<long?>(1);
+                CancellationToken cancellationToken)
+            {
+                latestLease = lease;
+                LastCycleOutcome = "Running";
+                return Task.FromResult<long?>(1);
+            }
 
             Task<bool> IMarketCategoryInstrumentCycleStore.TryRenewLeaseAsync(
                 MarketCategoryInstrumentCycleLease lease,
@@ -364,7 +562,16 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
             Task<bool> IMarketCategoryInstrumentCycleStore.TryBeginCategoryPrerequisiteAsync(
                 MarketCategoryInstrumentCycleLease lease,
                 DateTimeOffset nowUtc,
-                CancellationToken cancellationToken) => Task.FromResult(nowUtc < lease.WindowEndUtc);
+                CancellationToken cancellationToken)
+            {
+                if (nowUtc >= lease.WindowEndUtc || PrerequisiteAttempts >= 3)
+                {
+                    return Task.FromResult(false);
+                }
+
+                PrerequisiteAttempts++;
+                return Task.FromResult(true);
+            }
 
             Task<bool> IMarketCategoryInstrumentCycleStore.TryReserveCategoryAttemptAsync(
                 MarketCategoryInstrumentCycleLease lease,
@@ -381,7 +588,16 @@ public sealed class MarketCategoryInstrumentCycleCoordinatorTests
                 DateTimeOffset nowUtc,
                 bool succeeded,
                 string? safeError,
-                CancellationToken cancellationToken) => Task.FromResult(nowUtc < lease.WindowEndUtc && succeeded);
+                CancellationToken cancellationToken)
+            {
+                PrerequisiteError = safeError;
+                if (!succeeded)
+                {
+                    LastCycleOutcome = Enum.TryParse<MarketCategoryPrerequisiteSetup>(safeError, out _) ? "Pending" : "Failed";
+                }
+
+                return Task.FromResult(nowUtc < lease.WindowEndUtc);
+            }
 
             Task<bool> IMarketCategoryInstrumentCycleStore.CompleteCategoryAttemptAsync(
                 MarketCategoryInstrumentCycleLease lease,

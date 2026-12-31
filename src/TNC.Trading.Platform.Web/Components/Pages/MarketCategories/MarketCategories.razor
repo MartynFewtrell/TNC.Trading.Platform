@@ -2,10 +2,10 @@
 @page "/market-categories"
 @implements IDisposable
 @attribute [Authorize(Policy = PlatformAuthenticationDefaults.Policies.Viewer)]
-@using TNC.Trading.Platform.Web.Authentication
 @inject MarketCategoriesPagePresenter Presenter
 @inject PlatformNavigationAccessCoordinator NavigationAccessCoordinator
 @inject PlatformOperatorContextAccessor OperatorContextAccessor
+@inject PlatformShellContextProvider ShellContextProvider
 
 <PageTitle>Market categories</PageTitle>
 
@@ -23,12 +23,21 @@ else
         <div><h1>Market categories</h1><p class="hint">Saved market categories from the configured IG environment.</p></div>
     </section>
 
+    @if (Presenter.InitialCatalogueError is { } initialError)
+    {
+        <p class="error" role="alert" data-testid="market-categories-initial-error">@initialError</p>
+    }
+
     @if (Presenter.CollectionStatus is { } collectionStatus)
     {
         <PlatformAccordionSection Title="Instrument collection" IsOpen="true">
             <section class="panel" aria-label="Instrument collection schedule" data-testid="market-category-collection-status">
                 <div class="market-category-collection-summary">
-                    @if (collectionStatus.NextWakeUpUtc is { } nextWakeUp)
+                    @if (collectionStatus.IsDue)
+                    {
+                        <p>Scheduled check: Due now.</p>
+                    }
+                    else if (collectionStatus.NextWakeUpUtc is { } nextWakeUp)
                     {
                         <p>Next scheduled check: <time datetime="@nextWakeUp.ToString("O")">@nextWakeUp.ToLocalTime().ToString("g")</time></p>
                     }
@@ -53,9 +62,69 @@ else
     {
         <section class="panel" data-testid="market-categories-failure" role="alert"><p>@Presenter.Error</p></section>
     }
-    else if (!Presenter.State.HasSavedSnapshot)
+    else if (Presenter.State is { HasSavedSnapshot: false } firstLoad)
     {
-        <section class="panel" data-testid="market-categories-empty"><p>No saved market categories are available yet.</p></section>
+        <section class="panel" data-testid="market-categories-empty">
+            <div role="status">
+                <p>No saved market categories are available yet.</p>
+                @if (!Presenter.IsStale)
+                {
+                    if (firstLoad.InitialCatalogueSetupReady == false || firstLoad.InitialCatalogue?.State == "WaitingForSetup")
+                    {
+                        if (!canEditInterest)
+                        {
+                            <p>Waiting for an operator to complete setup.</p>
+                        }
+                        else if (firstLoad.InitialCatalogue is { State: "WaitingForSetup", SafeReason: "AllowanceTooSmall" })
+                        {
+                            <p>Setup required: the configured daily request allowance is too small for this download. Review and increase the approved allowance in Configuration. A daily reset alone will not help.</p>
+                        }
+                        else
+                        {
+                            <p>Setup required: save IG credentials and configure a positive daily request allowance in Configuration.</p>
+                        }
+                    }
+                    else if (firstLoad.InitialCatalogue is { } initial)
+                    {
+                        switch (initial.State)
+                        {
+                            case "Queued":
+                            case "Running":
+                                <p>Downloading market categories…</p>
+                                <RadzenProgressBarCircular Mode="ProgressBarMode.Indeterminate" AriaLabel="Market categories download" />
+                                break;
+                            case "WaitingForWindow":
+                                <p>Waiting for the trading window.
+                                    @if (initial.NextWindowOpeningUtc is { } opening)
+                                    {
+                                        <span>Next opening: <time datetime="@opening.ToString("O")">@opening.ToLocalTime().ToString("g")</time>.</span>
+                                    }
+                                </p>
+                                break;
+                            case "WaitingForAllowance":
+                                <p>Waiting for the shared daily request allowance. The download can resume when allowance is available in an eligible trading window.</p>
+                                break;
+                            case "Failed":
+                                <p>@(initial.FailureDetail ?? "The initial market category download failed.")</p>
+                                break;
+                            case "Completed":
+                                <p>The download completed. Reload Market categories to check the saved result.</p>
+                                break;
+                        }
+                    }
+                    else if (!canEditInterest)
+                    {
+                        <p>Waiting for an operator to start the download.</p>
+                    }
+                }
+            </div>
+            @if (canRetryCatalogue && Presenter.CanRetry)
+            {
+                var retryEnvironmentId = firstLoad.AppliedEnvironmentId;
+                var failedRequestId = firstLoad.InitialCatalogue!.RequestId;
+                <RadzenButton Text="Retry download" Click="@(_ => RetryInitialCatalogueAsync(retryEnvironmentId, failedRequestId))" data-testid="market-categories-retry" />
+            }
+        </section>
     }
     else
     {
@@ -79,7 +148,7 @@ else
                                 <td><a class="market-category-link" href="@($"/market-categories/{Uri.EscapeDataString(category.Code)}/instruments")">@category.Code</a></td>
                                 <td>@(category.NonTradeable ? "Non-tradeable (provider fact)" : "Tradeable")</td>
                                 <td>
-                                    @if (canEditInterest && displayedRevision.HasValue && displayedEnvironmentId is { } id && id != Guid.Empty)
+                                    @if (canEditInterest && !Presenter.IsStale && displayedRevision.HasValue && displayedEnvironmentId is { } id && id != Guid.Empty)
                                     {
                                         <input id="@checkboxId" type="checkbox" aria-label="@($"Interested in {category.Code}")" checked="@category.Interested"
                                                disabled="@(Presenter.SavingInterestCategoryCode is not null)"
@@ -152,23 +221,135 @@ else
 @code {
     private bool hasRequiredScope;
     private bool canEditInterest;
+    private bool canRetryCatalogue;
+    private bool disposed;
+    private bool polling;
+    private bool initialLoadComplete;
+    private bool initialTriggerConsidered;
     private readonly CancellationTokenSource requestLifetime = new();
 
     protected override async Task OnInitializedAsync()
     {
+        var token = requestLifetime.Token;
+        ShellContextProvider.EnvironmentChanged += OnEnvironmentChanged;
         hasRequiredScope = await NavigationAccessCoordinator.EnsureRequiredScopesAsync("/market-categories", PlatformAuthenticationDefaults.Scopes.Viewer);
-        if (hasRequiredScope)
+        if (hasRequiredScope && !token.IsCancellationRequested)
         {
-            canEditInterest = (await OperatorContextAccessor.GetCurrentAsync()).IsOperator;
-            await Presenter.LoadAsync(requestLifetime.Token);
+            var access = await OperatorContextAccessor.GetCurrentAsync();
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+            canEditInterest = access.IsOperator;
+            canRetryCatalogue = access.Roles.Contains(PlatformAuthenticationDefaults.Roles.Operator, StringComparer.Ordinal);
+            await Presenter.LoadAsync(token);
+            initialLoadComplete = !token.IsCancellationRequested;
         }
     }
 
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        // The static prerender reads saved state only; the interactive page may request work.
+        if (disposed || !initialLoadComplete || initialTriggerConsidered || requestLifetime.IsCancellationRequested)
+        {
+            return;
+        }
+        initialTriggerConsidered = true;
+        var token = requestLifetime.Token;
+        if (canEditInterest)
+        {
+            await UpdateInitialCatalogueAsync(
+                () => Presenter.RequestInitialCatalogueAsync(null, Presenter.State?.AppliedEnvironmentId, token), token);
+        }
+        _ = PollAsync(token);
+    }
+
+    private async Task RetryInitialCatalogueAsync(Guid? displayedEnvironmentId, long failedRequestId)
+    {
+        if (disposed || !canRetryCatalogue || Presenter.IsStale)
+        {
+            return;
+        }
+        var token = requestLifetime.Token;
+        await UpdateInitialCatalogueAsync(
+            () => Presenter.RequestInitialCatalogueAsync(failedRequestId, displayedEnvironmentId, token), token);
+        _ = PollAsync(token);
+    }
+
+    private async Task PollAsync(CancellationToken token)
+    {
+        if (polling || token.IsCancellationRequested || !Presenter.CanPoll)
+        {
+            return;
+        }
+        polling = true;
+        try
+        {
+            while (!token.IsCancellationRequested && Presenter.CanPoll)
+            {
+                await Presenter.WaitForPollAsync(token);
+                if (token.IsCancellationRequested)
+                {
+                    break;
+                }
+                await UpdateInitialCatalogueAsync(() => Presenter.PollInitialCatalogueAsync(token), token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            polling = false;
+        }
+    }
+
+    private async Task UpdateInitialCatalogueAsync(Func<Task> update, CancellationToken token)
+    {
+        var before = Presenter.State;
+        await update();
+        if (token.IsCancellationRequested)
+        {
+            return;
+        }
+
+        // Publish the saved table before waiting for the auxiliary schedule and quota read.
+        StateHasChanged();
+        if (!Presenter.IsStale
+            && before is { HasSavedSnapshot: false, AppliedEnvironmentId: { } environmentId }
+            && Presenter.State is { HasSavedSnapshot: true } saved
+            && saved.AppliedEnvironmentId == environmentId)
+        {
+            await Presenter.LoadCollectionStatusAsync(token);
+            if (!token.IsCancellationRequested)
+            {
+                StateHasChanged();
+            }
+        }
+    }
+
+    private void OnEnvironmentChanged() => _ = InvokeAsync(() =>
+    {
+        if (!disposed)
+        {
+            Presenter.MarkEnvironmentChanged();
+            requestLifetime.Cancel();
+            StateHasChanged();
+        }
+    });
+
     private Task SetInterestAsync(MarketCategoryViewModel category, ChangeEventArgs args, Guid? displayedEnvironmentId, long? displayedRevision) =>
-        Presenter.SetInterestAsync(category.Code, args.Value is bool interested && interested, displayedEnvironmentId, displayedRevision, requestLifetime.Token);
+        disposed || Presenter.IsStale ? Task.CompletedTask :
+            Presenter.SetInterestAsync(category.Code, args.Value is bool interested && interested, displayedEnvironmentId, displayedRevision, requestLifetime.Token);
 
     public void Dispose()
     {
+        if (disposed)
+        {
+            return;
+        }
+        disposed = true;
+        ShellContextProvider.EnvironmentChanged -= OnEnvironmentChanged;
         requestLifetime.Cancel();
         requestLifetime.Dispose();
     }

@@ -31,8 +31,11 @@ internal sealed class EfMarketCategoryInstrumentStatusReader(
         Guid environmentId, BrokerEnvironmentKind appliedBrokerEnvironment, DateOnly tradingDay, bool includeNeverCollected,
         CancellationToken cancellationToken)
     {
+        // Accounting can create a Pending row before any scheduled lease has been acquired.
+        // A genuine Pending attempt retains its fence after releasing the lease.
         var cycle = await dbContext.InstrumentCollectionCycleStates.AsNoTracking()
             .Where(item => item.BrokerEnvironmentId == environmentId && item.TradingDay == tradingDay)
+            .Where(item => item.Outcome != "Pending" || item.LeaseFence > 0)
             .OrderByDescending(item => item.ScheduledSlot)
             .Select(item => new
             {

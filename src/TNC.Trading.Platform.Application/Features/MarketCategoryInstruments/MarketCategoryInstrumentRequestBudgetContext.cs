@@ -1,3 +1,5 @@
+using TNC.Trading.Platform.Application.Features.MarketCategories;
+
 namespace TNC.Trading.Platform.Application.Features.MarketCategoryInstruments;
 
 /// <summary>Lease identity required to reserve provider calls from the durable per-environment allowance.</summary>
@@ -17,4 +19,5 @@ internal sealed record MarketCategoryInstrumentRequestBudgetContext(
     long? CategorySnapshotRevision = null,
     int? CategoryAttempt = null,
     Guid? BrokerEnvironmentId = null,
-    DateTimeOffset? CallDeadlineUtc = null);
+    DateTimeOffset? CallDeadlineUtc = null,
+    InitialMarketCatalogueClaim? InitialCatalogueClaim = null);

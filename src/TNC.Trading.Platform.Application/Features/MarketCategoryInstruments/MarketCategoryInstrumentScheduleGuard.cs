@@ -45,7 +45,8 @@ internal sealed class MarketCategoryInstrumentScheduleGuard(
             || !Enum.TryParse<BrokerEnvironmentKind>(applied.Kind, true, out var appliedKind)
             || appliedKind != environment
             || ((context.RequestClaim?.BrokerEnvironmentId ?? context.BrokerEnvironmentId) is { } expectedId
-                && applied.BrokerEnvironmentId != expectedId))
+                && applied.BrokerEnvironmentId != expectedId)
+            || (context.InitialCatalogueClaim is { } initialClaim && applied.BrokerEnvironmentId != initialClaim.BrokerEnvironmentId))
         {
             return null;
         }
@@ -76,6 +77,15 @@ internal sealed class MarketCategoryInstrumentScheduleGuard(
             return null;
         }
 
+        if (context.InitialCatalogueClaim is { } claim)
+        {
+            var now = clock.GetUtcNow().ToUniversalTime();
+            if (now >= claim.ExpiresAtUtc || now >= context.CallDeadlineUtc)
+            {
+                return null;
+            }
+        }
+
         var decision = schedulePolicy.Evaluate(new(
             true,
             true,
@@ -85,7 +95,7 @@ internal sealed class MarketCategoryInstrumentScheduleGuard(
             null));
         return decision.IsDue
             && decision.TradingDay == context.TradingDay
-            && (context.RequestClaim is not null || decision.SlotIndex == context.ScheduledSlot)
+            && (context.RequestClaim is not null || context.InitialCatalogueClaim is not null || decision.SlotIndex == context.ScheduledSlot)
             && decision.EffectiveUpdatesPerDay == context.EffectiveUpdatesPerDay
             ? decision.SlotIndex : null;
     }

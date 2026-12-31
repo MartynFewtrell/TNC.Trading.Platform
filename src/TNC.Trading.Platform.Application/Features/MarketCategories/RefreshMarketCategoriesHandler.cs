@@ -46,7 +46,7 @@ internal sealed class RefreshMarketCategoriesHandler(
             : await gateway.GetAsync(requestContext, token).ConfigureAwait(false);
         if (result is MarketCategoriesGatewayResult.Failed failed)
         {
-            return new(new MarketCategoriesRefreshOutcome.Failed(failed.Category, failed.SafeReason));
+            return new(new MarketCategoriesRefreshOutcome.Failed(failed.Category, failed.SafeReason) { Setup = failed.Setup });
         }
 
         var succeeded = (MarketCategoriesGatewayResult.Succeeded)result;

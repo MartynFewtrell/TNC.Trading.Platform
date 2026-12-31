@@ -121,7 +121,7 @@ internal sealed class PlatformComponentTestContext : Bunit.BunitContext
         Services.AddScoped<HomePagePresenter>();
         Services.AddScoped<StatusPagePresenter>();
         Services.AddScoped<AccountDetailsPagePresenter>();
-        Services.AddScoped<MarketCategoriesPagePresenter>();
+        Services.AddTransient<MarketCategoriesPagePresenter>();
         Services.AddScoped<MarketCategoryInstrumentsPagePresenter>();
         Services.AddScoped<AccountPreferencesPagePresenter>();
 

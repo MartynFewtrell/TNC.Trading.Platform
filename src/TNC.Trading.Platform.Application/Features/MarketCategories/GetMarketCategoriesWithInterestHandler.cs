@@ -12,7 +12,9 @@ internal sealed class GetMarketCategoriesWithInterestHandler(
     PlatformConfigurationService configurationService,
     TradingScheduleGate scheduleGate,
     TimeProvider timeProvider,
-    IMarketCategoryInstrumentCollectionRequestStore requestStore)
+    IMarketCategoryInstrumentCollectionRequestStore requestStore,
+    IInitialMarketCatalogueRequestStore initialCatalogueStore,
+    InitialMarketCatalogueSetup initialSetup)
 {
     public async Task<GetMarketCategoriesWithInterestResponse> HandleAsync(
         GetMarketCategoriesWithInterestRequest request,
@@ -32,6 +34,28 @@ internal sealed class GetMarketCategoriesWithInterestHandler(
         var interest = await interestReader.ReadAsync(id, environment, cancellationToken).ConfigureAwait(false);
         var status = await statusReader.ReadAsync(id, environment, tradingDay, cancellationToken).ConfigureAwait(false);
         var saved = await requestStore.ReadSavedAsync(id, null, cancellationToken).ConfigureAwait(false);
-        return new(true, environment, categorySnapshot, interest.Revision, interest.Interests, status, id, saved);
+        var initial = categorySnapshot is null
+            ? await initialCatalogueStore.GetStatusAsync(id, cancellationToken).ConfigureAwait(false)
+            : null;
+        if (initial?.State == InitialMarketCatalogueState.Completed)
+        {
+            // Publication can commit between the snapshot and request reads. Don't stop a poll without the saved result.
+            categorySnapshot = await categorySnapshotStore.GetAsync(id, cancellationToken).ConfigureAwait(false);
+            if (categorySnapshot is not null)
+            {
+                initial = null;
+            }
+        }
+
+        bool? setupReady = null;
+        if (request.IncludeInitialSetupReadiness && categorySnapshot is null
+            && (initial is null || initial.State == InitialMarketCatalogueState.Failed))
+        {
+            setupReady = await initialSetup.ReadConfiguredFrequencyAsync(id, environment, cancellationToken)
+                .ConfigureAwait(false) is not null;
+        }
+
+        return new(true, environment, categorySnapshot, interest.Revision, interest.Interests, status, id, saved,
+            initial, setupReady);
     }
 }

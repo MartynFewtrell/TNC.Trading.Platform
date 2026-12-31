@@ -43,8 +43,30 @@ internal static class MarketCategoriesEndpointMapping
                 .Select(item => item.CategoryCode)
                 .OrderBy(item => item, StringComparer.Ordinal)
                 .ToArray(),
-            response.AppliedEnvironmentId);
+            response.AppliedEnvironmentId,
+            response.Snapshot is null ? response.InitialCatalogue.ToResponse() : null,
+            response.Snapshot is null ? response.InitialCatalogueSetupReady : null);
     }
+
+    public static InitialMarketCatalogueStatusResponse? ToResponse(this InitialMarketCatalogueStatus? status)
+        => status is null ? null : new(
+            status.State.ToString(),
+            status.UpdatedAtUtc,
+            status.NextWindowOpeningUtc,
+            (status.State, status.Failure) switch
+            {
+                (InitialMarketCatalogueState.WaitingForSetup, MarketCategoriesFailureCategory.AllowanceTooSmall) =>
+                    "The configured daily allowance is too small to download market categories.",
+                (InitialMarketCatalogueState.Failed, MarketCategoriesFailureCategory.RateLimited) => "The market category provider rate limit was reached.",
+                (InitialMarketCatalogueState.Failed, MarketCategoriesFailureCategory.Timeout) => "The market category provider timed out.",
+                (InitialMarketCatalogueState.Failed, MarketCategoriesFailureCategory.MalformedProviderData) => "The market category provider returned invalid data.",
+                (InitialMarketCatalogueState.Failed, _) => "The initial market category download failed.",
+                _ => null
+            },
+            status.RetryEligible,
+            status.RequestId,
+            status is { State: InitialMarketCatalogueState.WaitingForSetup, Failure: MarketCategoriesFailureCategory.AllowanceTooSmall }
+                ? nameof(MarketCategoriesFailureCategory.AllowanceTooSmall) : null);
 
     public static IResult ToHttpResult(this RefreshMarketCategoriesResponse response)
         => response.Outcome switch
@@ -93,7 +115,9 @@ internal sealed record MarketCategoriesResponse(
     long? InterestRevision = null,
     string? AppliedBrokerEnvironment = null,
     IReadOnlyList<string>? DormantInterestedCategories = null,
-    Guid? AppliedEnvironmentId = null);
+    Guid? AppliedEnvironmentId = null,
+    InitialMarketCatalogueStatusResponse? InitialCatalogue = null,
+    bool? InitialCatalogueSetupReady = null);
 
 /// <summary>Provider category details and safe local collection state.</summary>
 internal sealed record MarketCategoryResponse(

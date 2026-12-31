@@ -46,14 +46,18 @@ internal sealed class GetMarketCategoryInstrumentStatusHandler(
             previousProgress));
         var effectiveFrequency = frequency.ForTradingDay(tradingDay);
         var collectionStatus = await statusReader.ReadAsync(environment, tradingDay, cancellationToken).ConfigureAwait(false);
+        // The status reader returns the latest saved slot in LastCompletedSlot, including in-progress rows.
+        var currentSlotInProgress = collectionStatus.LastCompletedSlot == decision.SlotIndex
+            && collectionStatus.CycleOutcome is ("Running" or "Pending");
+        var dueNow = decision.IsDue && !currentSlotInProgress;
         return new(
             true,
             environment,
             tradingDay,
             collectionStatus,
-            decision.IsDue,
+            dueNow,
             decision.SlotIndex,
-            schedulePolicy.GetNextWakeUpUtc(schedule, effectiveFrequency),
+            dueNow ? clock.GetUtcNow().ToUniversalTime() : schedulePolicy.GetNextWakeUpUtc(schedule, effectiveFrequency),
             decision.BlockReason?.ToString());
     }
 }

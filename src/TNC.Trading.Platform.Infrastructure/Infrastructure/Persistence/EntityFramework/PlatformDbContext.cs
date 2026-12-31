@@ -41,6 +41,7 @@ internal sealed class PlatformDbContext(DbContextOptions<PlatformDbContext> opti
     internal DbSet<AccountPreferencesDesiredStateAuditEntity> AccountPreferencesDesiredStateAudits => Set<AccountPreferencesDesiredStateAuditEntity>();
     internal DbSet<AccountPreferencesOperationEntity> AccountPreferencesOperations => Set<AccountPreferencesOperationEntity>();
     internal DbSet<MarketCategoryCatalogStateEntity> MarketCategoryCatalogStates => Set<MarketCategoryCatalogStateEntity>();
+    internal DbSet<InitialMarketCatalogueRequestEntity> InitialMarketCatalogueRequests => Set<InitialMarketCatalogueRequestEntity>();
     internal DbSet<MarketCategoryEntity> MarketCategories => Set<MarketCategoryEntity>();
     internal DbSet<MarketCategoryInterestStateEntity> MarketCategoryInterestStates => Set<MarketCategoryInterestStateEntity>();
     internal DbSet<MarketCategoryInterestEntity> MarketCategoryInterests => Set<MarketCategoryInterestEntity>();
@@ -317,6 +318,24 @@ internal sealed class PlatformDbContext(DbContextOptions<PlatformDbContext> opti
             entity.Property(item => item.Actor).HasMaxLength(128).IsRequired();
             entity.Property(item => item.CorrelationId).HasMaxLength(64).IsRequired();
             entity.Property(item => item.Phase).HasMaxLength(32).IsRequired();
+        });
+
+        modelBuilder.Entity<InitialMarketCatalogueRequestEntity>(entity =>
+        {
+            const string activeStates = "[State] IN (N'Queued', N'WaitingForWindow', N'WaitingForAllowance', N'WaitingForSetup', N'Running')";
+            entity.ToTable("InitialMarketCatalogueRequests", table =>
+            {
+                table.HasCheckConstraint("CK_InitialMarketCatalogueRequests_State", $"{activeStates} OR [State] IN (N'Completed', N'Failed')");
+                table.HasCheckConstraint("CK_InitialMarketCatalogueRequests_Lease",
+                    "([LeaseFence] IS NULL AND [LeaseExpiresAtUtc] IS NULL) OR ([LeaseFence] IS NOT NULL AND [LeaseExpiresAtUtc] IS NOT NULL)");
+            });
+            entity.HasKey(item => item.RequestId);
+            entity.HasIndex(item => new { item.BrokerEnvironmentId, item.RequestId });
+            entity.HasIndex(item => item.BrokerEnvironmentId).IsUnique().HasFilter(activeStates);
+            entity.HasOne<BrokerEnvironmentEntity>().WithMany()
+                .HasForeignKey(item => item.BrokerEnvironmentId).OnDelete(DeleteBehavior.Restrict);
+            entity.Property(item => item.State).HasConversion<string>().HasMaxLength(32);
+            entity.Property(item => item.Failure).HasConversion<string>().HasMaxLength(32);
         });
 
         modelBuilder.Entity<MarketCategoryCatalogStateEntity>(entity =>

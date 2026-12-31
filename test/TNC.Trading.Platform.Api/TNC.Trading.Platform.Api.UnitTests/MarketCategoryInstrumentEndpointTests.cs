@@ -39,6 +39,7 @@ public sealed class MarketCategoryInstrumentEndpointTests
             .ToDictionary(endpoint => endpoint.RoutePattern.RawText!, StringComparer.Ordinal);
 
         AssertPolicy(endpoints, "/api/platform/market-categories", PlatformAuthenticationDefaults.Policies.Viewer);
+        AssertPolicy(endpoints, "/api/platform/market-categories/initial-catalogue", PlatformAuthenticationDefaults.Policies.Operator);
         AssertPolicy(endpoints, "/api/platform/market-categories/{categoryCode}/instruments", PlatformAuthenticationDefaults.Policies.Viewer);
         AssertPolicy(endpoints, "/api/platform/market-categories/{categoryCode}/instruments/collection", PlatformAuthenticationDefaults.Policies.Operator);
         AssertPolicy(endpoints, "/api/platform/instrument-collection/status", PlatformAuthenticationDefaults.Policies.Viewer);

@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using TNC.Trading.Platform.Api.Hosting;
+using TNC.Trading.Platform.Application.Features.MarketCategories;
 using TNC.Trading.Platform.Application.Features.MarketCategoryInstruments;
 
 namespace TNC.Trading.Platform.Api.UnitTests;
@@ -23,6 +24,7 @@ public sealed class MarketCategoryInstrumentCollectorTests
         services.AddSingleton(probe);
         services.AddScoped<IMarketCategoryInstrumentCycleCoordinator, ProbeCoordinator>();
         services.AddScoped<IMarketCategoryInstrumentRequestProcessor, ProbeProcessor>();
+        services.AddScoped<IInitialMarketCatalogueRequestProcessor, ProbeInitialCatalogueProcessor>();
         services.AddHostedService<MarketCategoryInstrumentCollector>();
 
         await using var provider = services.BuildServiceProvider(validateScopes: true);
@@ -48,6 +50,7 @@ public sealed class MarketCategoryInstrumentCollectorTests
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton(probe);
         services.AddScoped<IMarketCategoryInstrumentRequestProcessor, ProbeProcessor>();
+        services.AddScoped<IInitialMarketCatalogueRequestProcessor, ProbeInitialCatalogueProcessor>();
         services.AddScoped<IMarketCategoryInstrumentCycleCoordinator, BlockingCoordinator>();
         services.AddHostedService<MarketCategoryInstrumentCollector>();
         await using var provider = services.BuildServiceProvider(validateScopes: true);
@@ -55,7 +58,8 @@ public sealed class MarketCategoryInstrumentCollectorTests
         await collector.StartAsync(CancellationToken.None);
         try
         {
-            await Task.WhenAll(probe.ScheduledStarted.Task, probe.SecondQueuedTick.Task).WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.WhenAll(probe.ScheduledStarted.Task, probe.SecondQueuedTick.Task, probe.InitialCatalogueStarted.Task)
+                .WaitAsync(TimeSpan.FromSeconds(5));
         }
         finally
         {
@@ -78,6 +82,7 @@ public sealed class MarketCategoryInstrumentCollectorTests
         public List<Guid> DisposedQueuedScopeIds { get; } = [];
         public TaskCompletionSource SecondQueuedTick { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ScheduledStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource InitialCatalogueStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int TickCount => Volatile.Read(ref tickCount);
 
         public int RecordTick(Guid scopeId)
@@ -102,6 +107,15 @@ public sealed class MarketCategoryInstrumentCollectorTests
             {
                 DisposedScopeIds.Add(scopeId);
             }
+        }
+    }
+
+    private sealed class ProbeInitialCatalogueProcessor(CollectorProbe probe) : IInitialMarketCatalogueRequestProcessor
+    {
+        public Task ProcessNextAsync(CancellationToken cancellationToken)
+        {
+            probe.InitialCatalogueStarted.TrySetResult();
+            return Task.CompletedTask;
         }
     }
 

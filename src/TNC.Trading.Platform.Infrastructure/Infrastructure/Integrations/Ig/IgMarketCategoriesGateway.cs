@@ -44,12 +44,23 @@ internal sealed class IgMarketCategoriesGateway(
                     "The applied broker environment is unavailable.");
             }
 
+            if (requestBudgetContext?.InitialCatalogueClaim is { } claim
+                && (context!.BrokerEnvironmentId != claim.BrokerEnvironmentId
+                    || !string.Equals(context.EndpointProfile, requestBudgetContext.AppliedEndpointProfile, StringComparison.Ordinal)))
+            {
+                throw new MarketCategoryInstrumentEnvironmentChangedException();
+            }
+
             var credentials = await protectedCredentialService.GetCredentialsAsync(context!.BrokerEnvironmentId, collectionToken).ConfigureAwait(false);
             if (!HasCredentials(credentials))
             {
                 return new MarketCategoriesGatewayResult.Failed(
                     MarketCategoriesFailureCategory.UnsupportedEnvironment,
-                    "The applied broker environment is unavailable.");
+                    "The applied broker environment is unavailable.")
+                {
+                    Setup = requestBudgetContext is { IsManualOperation: false }
+                        ? MarketCategoryPrerequisiteSetup.MissingCredentials : null
+                };
             }
 
             var environmentId = context.BrokerEnvironmentId;
@@ -90,9 +101,17 @@ internal sealed class IgMarketCategoriesGateway(
                 exception.Category,
                 exception.Category == MarketCategoriesFailureCategory.AllowanceExceeded
                     ? "IG request allowance is unavailable."
-                    : "IG market categories request was rejected.");
+                    : "IG market categories request was rejected.")
+            {
+                Setup = exception.Setup
+            };
         }
-        catch (InvalidOperationException)
+        catch (MarketCategoryInstrumentScheduleClosedException) when (requestBudgetContext?.InitialCatalogueClaim is not null)
+        {
+            return new MarketCategoriesGatewayResult.Failed(MarketCategoriesFailureCategory.ScheduleClosed, "IG market categories collection window closed.");
+        }
+        catch (InvalidOperationException exception) when (requestBudgetContext?.InitialCatalogueClaim is null
+            || exception is not (InitialMarketCatalogueClaimLostException or MarketCategoryInstrumentEnvironmentChangedException))
         {
             return new MarketCategoriesGatewayResult.Failed(MarketCategoriesFailureCategory.UnsupportedEnvironment, "The applied broker environment is unavailable.");
         }
@@ -220,17 +239,50 @@ internal sealed class IgMarketCategoriesGateway(
                 baseAddress,
                 cancellationToken).ConfigureAwait(false))
         {
+            if (requestBudgetContext?.InitialCatalogueClaim is not null)
+            {
+                throw new MarketCategoryInstrumentEnvironmentChangedException();
+            }
+
             throw new MarketCategoriesProviderException(
                 MarketCategoriesFailureCategory.UnsupportedEnvironment,
                 "The applied broker environment changed during provider access.");
         }
 
-        if (requestBudgetContext is not null
+        if (requestBudgetContext is { IsManualOperation: false } scheduled)
+        {
+            var denial = await requestBudget.ReserveScheduledCatalogueCallAsync(environment, scheduled, cancellationToken).ConfigureAwait(false);
+            if (denial is not null)
+            {
+                throw new MarketCategoriesProviderException(
+                    MarketCategoriesFailureCategory.AllowanceExceeded,
+                    "IG provider request allowance is unavailable.",
+                    denial switch
+                    {
+                        MarketCategoryInstrumentFailureCategory.AllowanceUnavailable => MarketCategoryPrerequisiteSetup.AllowanceUnavailable,
+                        MarketCategoryInstrumentFailureCategory.AllowanceZero => MarketCategoryPrerequisiteSetup.AllowanceZero,
+                        _ => null
+                    });
+            }
+        }
+        else if (requestBudgetContext is not null
             && !await requestBudget.TryReserveAsync(environment, requestBudgetContext, cancellationToken).ConfigureAwait(false))
         {
+            if (requestBudgetContext.InitialCatalogueClaim is not null
+                && !await requestBudget.IsExecutionContextStillActiveAsync(environment, requestBudgetContext, cancellationToken).ConfigureAwait(false))
+            {
+                throw new MarketCategoryInstrumentScheduleClosedException();
+            }
+
             throw new MarketCategoriesProviderException(
                 MarketCategoriesFailureCategory.AllowanceExceeded,
                 "IG provider request allowance is unavailable.");
+        }
+
+        if (requestBudgetContext?.InitialCatalogueClaim is not null
+            && !await requestBudget.IsExecutionContextStillActiveAsync(environment, requestBudgetContext, cancellationToken).ConfigureAwait(false))
+        {
+            throw new MarketCategoryInstrumentScheduleClosedException();
         }
     }
 
@@ -249,8 +301,10 @@ internal sealed class IgMarketCategoriesGateway(
         [property: JsonPropertyName("code")] string? Code,
         [property: JsonPropertyName("nonTradeable")] bool? NonTradeable);
 
-    private sealed class MarketCategoriesProviderException(MarketCategoriesFailureCategory category, string message) : Exception(message)
+    private sealed class MarketCategoriesProviderException(
+        MarketCategoriesFailureCategory category, string message, MarketCategoryPrerequisiteSetup? setup = null) : Exception(message)
     {
         public MarketCategoriesFailureCategory Category { get; } = category;
+        public MarketCategoryPrerequisiteSetup? Setup { get; } = setup;
     }
 }

@@ -20,8 +20,19 @@ internal static class MarketCategoryInstrumentEndpoints
             .RequireAuthorization(PlatformAuthenticationDefaults.Policies.Viewer)
             .WithName("GetMarketCategoriesWithInterest")
             .WithSummary("Get saved market categories and instrument collection status.")
-            .WithDescription("Returns the applied environment's saved categories, operator interest, and saved collection status without calling IG.")
+            .WithDescription("Returns the applied environment's saved categories, operator interest and saved collection and first-load status without calling IG.")
             .Produces<MarketCategoriesResponse>()
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+        platform.MapPost("/market-categories/initial-catalogue", RequestInitialCatalogueAsync)
+            .RequireAuthorization(PlatformAuthenticationDefaults.Policies.Operator)
+            .WithName("RequestInitialMarketCatalogue")
+            .WithSummary("Queue the first catalogue download for the applied environment.")
+            .WithDescription("Does not call IG. Operators and Administrators may trigger; explicit retry requires the Operator role and the displayed failed request ID.")
+            .Produces<InitialMarketCatalogueAdmissionResponse>()
+            .ProducesValidationProblem()
+            .Produces(StatusCodes.Status401Unauthorized)
+            .Produces(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status409Conflict)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
         platform.MapPost("/market-categories/refresh", RefreshMarketCategoriesAsync)
             .RequireAuthorization(PlatformAuthenticationDefaults.Policies.Operator)
@@ -74,12 +85,15 @@ internal static class MarketCategoryInstrumentEndpoints
     }
 
     private static async Task<IResult> GetMarketCategoriesAsync(
+        ClaimsPrincipal user,
         GetMarketCategoriesWithInterestHandler handler,
         CancellationToken cancellationToken)
     {
         try
         {
-            var result = await handler.HandleAsync(new GetMarketCategoriesWithInterestRequest(), cancellationToken)
+            var includeSetup = user.IsInRole(PlatformAuthenticationDefaults.Roles.Operator)
+                || user.IsInRole(PlatformAuthenticationDefaults.Roles.Administrator);
+            var result = await handler.HandleAsync(new GetMarketCategoriesWithInterestRequest(includeSetup), cancellationToken)
                 .ConfigureAwait(false);
             return result.IsAvailable
                 ? TypedResults.Ok(result.ToResponse())
@@ -91,6 +105,55 @@ internal static class MarketCategoryInstrumentEndpoints
         {
             return TypedResults.Problem(
                 "Saved market-category status is unavailable.",
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+    }
+
+    internal static async Task<IResult> RequestInitialCatalogueAsync(
+        InitialMarketCatalogueHttpRequest request,
+        ClaimsPrincipal user,
+        RequestInitialMarketCatalogueHandler handler,
+        CancellationToken cancellationToken)
+    {
+        if (user.Identity?.IsAuthenticated != true)
+        {
+            return TypedResults.Unauthorized();
+        }
+
+        var isOperator = user.IsInRole(PlatformAuthenticationDefaults.Roles.Operator);
+        if (!isOperator && (request.Retry || !user.IsInRole(PlatformAuthenticationDefaults.Roles.Administrator)))
+        {
+            return TypedResults.StatusCode(StatusCodes.Status403Forbidden);
+        }
+
+        if (request.ExpectedEnvironmentId == Guid.Empty)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]>
+            {
+                [nameof(request.ExpectedEnvironmentId)] = ["Expected environment ID is required."]
+            });
+        }
+
+        if (request.Retry ? request.FailedRequestId is null or <= 0 : request.FailedRequestId is not null)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]>
+            {
+                [nameof(request.FailedRequestId)] = ["A positive failed request ID is required for retry only."]
+            });
+        }
+
+        try
+        {
+            var result = await handler.HandleAsync(request.ExpectedEnvironmentId, request.FailedRequestId, cancellationToken)
+                .ConfigureAwait(false);
+            return result.Outcome == InitialMarketCatalogueAdmissionOutcome.EnvironmentUnavailable
+                ? MarketCategoryInstrumentEndpointMapping.EnvironmentChanged()
+                : TypedResults.Ok(new InitialMarketCatalogueAdmissionResponse(result.Outcome.ToString(),
+                    result.Status.ToResponse()));
+        }
+        catch (InvalidOperationException)
+        {
+            return TypedResults.Problem("The initial catalogue request is unavailable.",
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
     }
