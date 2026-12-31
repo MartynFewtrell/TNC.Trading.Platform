@@ -95,6 +95,7 @@ public sealed class SqlServerDatabaseFixture : IAsyncLifetime
             DROP TABLE IF EXISTS [MarketCategoryInstrumentCatalogStates];
             DROP TABLE IF EXISTS [MarketCategoryInterests];
             DROP TABLE IF EXISTS [MarketCategoryInterestStates];
+            DROP TABLE IF EXISTS [InitialMarketCatalogueRequests];
             DROP TABLE IF EXISTS [InstrumentCollectionCategoryAttempts];
             DROP TABLE IF EXISTS [InstrumentCollectionCycleStates];
             DROP TABLE IF EXISTS [InstrumentCollectionSettings];

@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using TNC.Trading.Platform.Application.Features.MarketCategories;
 using TNC.Trading.Platform.Application.Features.MarketCategoryInstruments;
 
 namespace TNC.Trading.Platform.Api.Hosting;
@@ -13,7 +14,34 @@ internal sealed class MarketCategoryInstrumentCollector(
     private static readonly TimeSpan ConfigurationRecheckInterval = TimeSpan.FromSeconds(30);
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
-        Task.WhenAll(RunScheduledAsync(stoppingToken), RunQueuedAsync(stoppingToken));
+        Task.WhenAll(RunScheduledAsync(stoppingToken), RunQueuedAsync(stoppingToken), RunInitialCatalogueAsync(stoppingToken));
+
+    private async Task RunInitialCatalogueAsync(CancellationToken stoppingToken)
+    {
+        await Task.Yield();
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                await using var scope = serviceScopeFactory.CreateAsyncScope();
+                var processor = scope.ServiceProvider.GetRequiredService<IInitialMarketCatalogueRequestProcessor>();
+                await processor.ProcessNextAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception exception)
+            {
+                logger.LogError(exception, "Initial market catalogue collection tick failed.");
+            }
+
+            if (!await WaitForNextTickAsync(timeProvider.GetUtcNow().Add(ConfigurationRecheckInterval), stoppingToken).ConfigureAwait(false))
+            {
+                return;
+            }
+        }
+    }
 
     // Independent scoped ticks keep a slow queue attempt from postponing scheduled work and
     // vice versa. The durable per-category admission arbitrates overlap, including across hosts.

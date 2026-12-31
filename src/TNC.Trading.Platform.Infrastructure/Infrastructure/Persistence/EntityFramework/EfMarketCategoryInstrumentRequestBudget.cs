@@ -78,9 +78,30 @@ internal sealed class EfMarketCategoryInstrumentRequestBudget(
                 nowUtc,
                 context.ScheduleWindowEndUtc ?? DateTimeOffset.MinValue,
                 1,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                context.InitialCatalogueClaim is null ? null : context,
+                scheduleGuard).ConfigureAwait(false);
         }
 
+        return await ReserveScheduledCycleCallAsync(environment, context, nowUtc, cancellationToken).ConfigureAwait(false) is null;
+    }
+
+    public async Task<MarketCategoryInstrumentFailureCategory?> ReserveScheduledCatalogueCallAsync(
+        BrokerEnvironmentKind environment, MarketCategoryInstrumentRequestBudgetContext context, CancellationToken cancellationToken)
+    {
+        var nowUtc = timeProvider.GetUtcNow().ToUniversalTime();
+        if (!await IsExecutionContextStillActiveAsync(environment, context, cancellationToken).ConfigureAwait(false))
+        {
+            return MarketCategoryInstrumentFailureCategory.ScheduleClosed;
+        }
+
+        return await ReserveScheduledCycleCallAsync(environment, context, nowUtc, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<MarketCategoryInstrumentFailureCategory?> ReserveScheduledCycleCallAsync(
+        BrokerEnvironmentKind environment, MarketCategoryInstrumentRequestBudgetContext context,
+        DateTimeOffset nowUtc, CancellationToken cancellationToken)
+    {
         if (!await cycleStore.TryRenewLeaseAsync(
                 environment,
                 context.TradingDay,
@@ -92,10 +113,10 @@ internal sealed class EfMarketCategoryInstrumentRequestBudget(
                 cancellationToken,
                 context.ScheduleWindowEndUtc).ConfigureAwait(false))
         {
-            return false;
+            return MarketCategoryInstrumentFailureCategory.LeaseLost;
         }
 
-        return await cycleStore.TryConsumeRequestBudgetAsync(
+        return await cycleStore.ReserveCycleBudgetAsync(
             environment,
             context.TradingDay,
             context.ScheduledSlot,
@@ -133,7 +154,8 @@ internal sealed class EfMarketCategoryInstrumentRequestBudget(
             context.TradingDay,
             freshAttemptCost,
             remainingAttemptCost,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            context.InitialCatalogueClaim?.BrokerEnvironmentId).ConfigureAwait(false);
         return context.ScheduleCancellationToken.IsCancellationRequested
             || context.ScheduleWindowEndUtc is { } windowEnd && timeProvider.GetUtcNow().ToUniversalTime() >= windowEnd
             ? MarketCategoryInstrumentFailureCategory.ScheduleClosed

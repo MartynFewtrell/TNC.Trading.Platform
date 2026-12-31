@@ -62,20 +62,31 @@ internal sealed class EfMarketCategorySnapshotStore(
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         var nowUtc = (timeProvider ?? TimeProvider.System).GetUtcNow().ToUniversalTime();
+        var initialClaim = manualContext?.InitialCatalogueClaim;
         var windowEndUtc = lease?.WindowEndUtc ?? manualContext?.ScheduleWindowEndUtc;
         if (windowEndUtc is { } windowEnd
             && (nowUtc >= windowEnd || windowEnd.Offset != TimeSpan.Zero))
         {
-            throw new InvalidOperationException("The Trading window closed before category snapshot publication.");
+            throw initialClaim is null
+                ? new InvalidOperationException("The Trading window closed before category snapshot publication.")
+                : new MarketCategoryInstrumentScheduleClosedException();
         }
 
         await EnsureManualScheduleActiveAsync(manualEnvironment, manualContext, cancellationToken).ConfigureAwait(false);
-        var brokerEnvironmentId = await ResolveBrokerEnvironmentIdAsync(cancellationToken).ConfigureAwait(false);
+        var brokerEnvironmentId = initialClaim?.BrokerEnvironmentId
+            ?? await ResolveBrokerEnvironmentIdAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken).ConfigureAwait(false);
-        await MarketCategoryInstrumentSqlLock.AcquireAsync(
-            dbContext, $"MarketCategoryInstruments/{brokerEnvironmentId:N}", "Exclusive", cancellationToken).ConfigureAwait(false);
+        await EfInitialMarketCatalogueRequestStore.LockCatalogueAsync(dbContext, brokerEnvironmentId, cancellationToken).ConfigureAwait(false);
         await MarketCategoryInstrumentSqlLock.AcquireAsync(
             dbContext, $"MarketCategoryInstrumentInterests/{brokerEnvironmentId:N}", "Exclusive", cancellationToken).ConfigureAwait(false);
+        if (initialClaim is not null
+            && (!await EfInitialMarketCatalogueRequestStore.RunningClaim(dbContext, initialClaim, (timeProvider ?? TimeProvider.System).GetUtcNow())
+                    .AnyAsync(cancellationToken).ConfigureAwait(false)
+                || await EfInitialMarketCatalogueRequestStore.HasSnapshotAsync(dbContext, brokerEnvironmentId, cancellationToken).ConfigureAwait(false)))
+        {
+            throw new InitialMarketCatalogueClaimLostException();
+        }
+
         if (lease is not null)
         {
             await MarketCategoryInstrumentSqlLock.AcquireAsync(
@@ -165,7 +176,9 @@ internal sealed class EfMarketCategorySnapshotStore(
             && (cancellationToken.IsCancellationRequested
                 || (timeProvider ?? TimeProvider.System).GetUtcNow().ToUniversalTime() >= commitWindowEnd))
         {
-            throw new InvalidOperationException("The Trading window closed before category snapshot commit.");
+            throw initialClaim is null
+                ? new InvalidOperationException("The Trading window closed before category snapshot commit.")
+                : new MarketCategoryInstrumentScheduleClosedException();
         }
 
         await EnsureManualScheduleActiveAsync(manualEnvironment, manualContext, cancellationToken).ConfigureAwait(false);
@@ -176,13 +189,26 @@ internal sealed class EfMarketCategorySnapshotStore(
             lease?.BrokerEnvironment
                 ?? manualEnvironment
                 ?? await GetAppliedEnvironmentKindAsync(cancellationToken).ConfigureAwait(false),
-            lease?.EndpointProfile,
-            cancellationToken).ConfigureAwait(false);
+            lease?.EndpointProfile ?? (initialClaim is null ? null : manualContext?.AppliedEndpointProfile),
+            cancellationToken, reportEnvironmentChange: initialClaim is not null).ConfigureAwait(false);
         if (windowEndUtc is not null
             && (cancellationToken.IsCancellationRequested
                 || (timeProvider ?? TimeProvider.System).GetUtcNow().ToUniversalTime() >= windowEndUtc))
         {
-            throw new InvalidOperationException("The Trading window closed before category snapshot commit.");
+            throw initialClaim is null
+                ? new InvalidOperationException("The Trading window closed before category snapshot commit.")
+                : new MarketCategoryInstrumentScheduleClosedException();
+        }
+
+        if (initialClaim is not null)
+        {
+            var completedAt = (timeProvider ?? TimeProvider.System).GetUtcNow().ToUniversalTime();
+            if (await EfInitialMarketCatalogueRequestStore.SetStatusAsync(
+                    EfInitialMarketCatalogueRequestStore.CurrentClaim(dbContext, initialClaim, completedAt),
+                    InitialMarketCatalogueState.Completed, completedAt, null, null, cancellationToken).ConfigureAwait(false) != 1)
+            {
+                throw new InitialMarketCatalogueClaimLostException();
+            }
         }
 
         await EnsureManualScheduleActiveAsync(manualEnvironment, manualContext, cancellationToken).ConfigureAwait(false);

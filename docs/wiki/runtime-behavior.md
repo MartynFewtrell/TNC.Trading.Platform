@@ -80,18 +80,74 @@ publication. The category prerequisite and each category have bounded retries;
 rate limiting or exhausted allowance pauses safely instead of retrying without
 limit.
 
+Missing or unusable IG credentials and unset or zero allowance do not mark
+the current slot observed. While it is eligible, the worker rechecks setup
+about every 30 seconds without claiming the slot or starting a provider
+attempt. If setup changes after an attempt starts, the worker can leave the
+prerequisite pending with a safe setup reason. It retains the attempt count
+and any requests already charged. Saving valid setup lets the worker resume
+in the same slot if it is still eligible and has attempts left. A configured
+allowance that has already been spent keeps the normal exhaustion outcome.
+
 `InstrumentUpdatesPerDay` defaults to one and is bounded from one to four.
 Requests for higher frequency require an operator-approved, environment-
 specific non-trading allowance and measured capacity. The allowance is shared
 with category, session, and instrument requests from scheduled, manual
 category refresh, and queued collection; frequency is not an HTTP
 quota. An unset or zero allowance pauses provider collection. The status API
-and UI report used/approved request counts, due/next slot, outcomes and safe
-failure categories without provider response bodies or credentials.
+and UI report used/approved request counts, outcomes and safe failure
+categories without provider response bodies or credentials. The status read
+returns the current time for a slot that is due and unobserved, and the next
+scheduled boundary otherwise. It keeps actual scheduled running, pending or
+failure state. First-load and other on-demand charges count toward usage but
+do not by themselves mark the scheduled slot as pending.
+
+### Initial catalogue collection
+
+First-load work is stored separately from per-category instrument requests.
+Admission checks the applied environment, usable credentials, a positive
+configured allowance, and the absence of a saved catalogue. Repeated triggers
+return the existing request. A failed request is never restarted by a normal
+trigger; an eligible explicit retry creates another attempt and retains the
+failed row. Retry is bound to the displayed failed request ID; a stale retry
+does not start another attempt. The initial trigger requires Operator or
+Administrator; explicit retry requires the Operator role. Neither endpoint
+nor Web calls IG.
+There is no automatic purge of these request records.
+
+The collector checks the applied environment about every 30 seconds. An
+unfinished claim is recoverable when its two-minute lease expires. A request
+can be queued, running, waiting for the next window, waiting for setup,
+waiting for allowance, completed, or failed with a safe failure category.
+Before the first call, there must be room for a session and a catalogue
+request. If the configured daily cap cannot cover that minimum, the request
+waits for setup (`AllowanceTooSmall`), not for the daily reset. If the cap
+is sufficient but already spent, the request waits for allowance. Each
+actual call, including replay, checks the window and uses the
+shared daily allowance; charges are not rolled back on provider failure.
+
+Scheduled refresh keeps its existing behavior and may already be fetching
+when first-load processing starts. Publication is serialized for the same
+environment: if another refresh saves a catalogue first, the first-load
+request finishes without replacing it. A failed or expired first-load
+attempt cannot overwrite the last saved snapshot.
+
+The [first-load API](api-reference.md#first-catalogue-download) binds the
+trigger to the expected applied environment ID. The interactive
+[Market Categories page](operator-guide.md#first-catalogue-download) sends
+one normal trigger only after reading that setup is ready and there is no
+snapshot or saved request. An empty saved snapshot still wins. Viewers
+observe saved state only. The page polls the catalogue GET every 5 seconds
+for queued/running work and every 30 seconds while waiting. It stops on a
+saved snapshot, terminal result, read failure, applied-environment change,
+or disposal. When a first saved snapshot appears on the page, the table can
+render before the one-time status refresh updates the schedule and quota.
+A new visit resumes observation from SQL; no polling request creates or
+retries work.
 
 ### Queued on-demand collection
 
-The same API-hosted collector runs a second, independent loop for the
+The same API-hosted collector runs an independent loop for the
 environment-scoped SQL request queue, so slow queued work does not postpone
 scheduled ticks and vice versa. Requests come from an Interest selection, an
 Operator or Administrator preview of a never-collected category, an explicit

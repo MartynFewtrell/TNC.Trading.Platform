@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using TNC.Trading.Platform.Application.Configuration;
 using TNC.Trading.Platform.Application.Features.MarketCategories;
 using TNC.Trading.Platform.Application.Features.MarketCategoryInstruments;
+using TNC.Trading.Platform.Application.Services;
 using TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework;
 using TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework.Entities;
 
@@ -296,6 +297,81 @@ public sealed class MarketCategoryInstrumentSqlIntegrationTests(SqlServerDatabas
     }
 
     /// <summary>
+    /// First-load WI2 Task 2.2: a budget-only debit through the shared manual accounting
+    /// path must count against the allowance without hiding the single due slot.
+    /// A real scheduled attempt then takes priority, even after releasing its lease for setup.
+    /// </summary>
+    [Fact]
+    public async Task HandleAsync_ShouldReportDueUntilAttemptStarts_WhenOnlyBudgetHasBeenCharged()
+    {
+        var token = fixture.CancellationToken;
+        var now = new DateTimeOffset(2026, 9, 28, 10, 0, 0, TimeSpan.Zero);
+        var day = new DateOnly(2026, 9, 28);
+        var nextOpening = new DateTimeOffset(2026, 9, 29, 9, 0, 0, TimeSpan.Zero);
+        var windowEnd = new DateTimeOffset(2026, 9, 28, 17, 0, 0, TimeSpan.Zero);
+        var timeProvider = new SequenceTimeProvider(now);
+        const BrokerEnvironmentKind environment = BrokerEnvironmentKind.Demo;
+
+        await fixture.ResetDatabaseAsync();
+        await using var context = fixture.CreateDbContext();
+        await context.Database.MigrateAsync(token);
+        var environmentId = await SqlServerDatabaseFixture.GetIgDemoBrokerEnvironmentIdAsync(context, token);
+        var resolver = new FakeResolver(environmentId, canAccessMarketData: true);
+        var settings = await context.InstrumentCollectionSettings.SingleAsync(item => item.BrokerEnvironmentId == environmentId, token);
+        Assert.Equal(1, settings.CurrentUpdatesPerDay);
+        settings.ApprovedNonTradingDailyRequestAllowance = 4;
+        await context.SaveChangesAsync(token);
+
+        await using var readContext = fixture.CreateDbContext();
+        using var protection = PlatformConfigurationIntegrationTestHelpers.CreateDataProtectionProvider();
+        var configuration = new PlatformConfigurationService(PlatformConfigurationIntegrationTestHelpers.CreateConfigurationStore(
+            readContext, PlatformConfigurationIntegrationTestHelpers.CreateConfiguration(), protection.Provider));
+        var schedule = await configuration.ReadTradingScheduleAsync(token);
+        var revision = MarketCategoryInstrumentSchedulePolicy.GetScheduleRevision(schedule);
+        var store = new EfMarketCategoryInstrumentCycleStore(context, resolver, timeProvider);
+        var clock = new TimeProviderMarketCategoryInstrumentClock(timeProvider);
+        var gate = new TradingScheduleGate();
+        var handler = new GetMarketCategoryInstrumentStatusHandler(
+            resolver, configuration, new EfMarketCategoryInstrumentFrequencyStore(readContext, resolver),
+            new EfMarketCategoryInstrumentCycleStore(readContext, resolver, timeProvider),
+            new EfMarketCategoryInstrumentStatusReader(readContext, resolver), gate, new(gate, clock), clock);
+
+        Assert.True(await store.TryConsumeManualRequestBudgetAsync(environment, day, 0, revision, now, windowEnd, 2, token));
+        var saved = await readContext.InstrumentCollectionCycleStates.AsNoTracking().SingleAsync(token);
+        Assert.Equal("Pending", saved.Outcome);
+        Assert.Equal(0L, saved.LeaseFence);
+
+        var due = await handler.HandleAsync(new(), token);
+        var dueStatus = Assert.IsType<MarketCategoryInstrumentCollectionStatus>(due.CollectionStatus);
+        Assert.True(due.IsDue);
+        Assert.Equal(0, due.CurrentSlot);
+        Assert.Equal(now, due.NextWakeUpUtc);
+        Assert.Null(dueStatus.LastCompletedSlot);
+        Assert.Null(dueStatus.CycleOutcome);
+        Assert.Equal(2, dueStatus.UsedRequestBudget);
+        Assert.Equal(4, dueStatus.ApprovedDailyRequestAllowance);
+
+        var owner = Guid.NewGuid();
+        var fence = Assert.IsType<long>(await store.TryAcquireLeaseAsync(
+            environment, day, 0, revision, owner, now, TimeSpan.FromMinutes(2), token, windowEnd));
+        var running = await handler.HandleAsync(new(), token);
+        Assert.False(running.IsDue);
+        Assert.Equal(nextOpening, running.NextWakeUpUtc);
+        Assert.Equal("Running", running.CollectionStatus?.CycleOutcome);
+
+        Assert.True(await store.TryBeginCategoryPrerequisiteAsync(environment, day, 0, owner, fence, now, token, windowEnd));
+        Assert.True(await store.CompleteCategoryPrerequisiteAsync(
+            environment, day, 0, owner, fence, now, false, "MissingCredentials", token, windowEnd));
+        var pending = await handler.HandleAsync(new(), token);
+        var pendingStatus = Assert.IsType<MarketCategoryInstrumentCollectionStatus>(pending.CollectionStatus);
+        Assert.False(pending.IsDue);
+        Assert.Equal(nextOpening, pending.NextWakeUpUtc);
+        Assert.Equal("Pending", pendingStatus.CycleOutcome);
+        Assert.Equal("MissingCredentials", pendingStatus.SafeCategoryFailure);
+        Assert.Equal(2, pendingStatus.UsedRequestBudget);
+    }
+
+    /// <summary>
     /// Trace: Market Category Instruments Work Items 2 and 3.
     /// Verifies: an explicit provider response with page 0, one page, and zero results publishes a complete empty snapshot.
     /// Expected: a fresh reader sees a versioned empty page and the retained run has zero observations.
@@ -530,6 +606,69 @@ public sealed class MarketCategoryInstrumentSqlIntegrationTests(SqlServerDatabas
         Assert.True(await store.CompleteCycleAsync(BrokerEnvironmentKind.Demo, day, 0, secondOwner, secondFence.Value, now.AddSeconds(13), "Completed", fixture.CancellationToken));
     }
 
+    // First-load WI2: a late setup denial releases the scheduled slot without losing charged usage or attempt fencing.
+    [Fact]
+    public async Task CompleteCategoryPrerequisiteAsync_ShouldReleaseUnobservedSlot_WhenSetupChanges()
+    {
+        await fixture.ResetDatabaseAsync();
+        var cancellationToken = fixture.CancellationToken;
+        var environment = BrokerEnvironmentKind.Demo;
+        var now = new DateTimeOffset(2026, 9, 24, 12, 0, 0, TimeSpan.Zero);
+        var day = new DateOnly(2026, 9, 24);
+        var owner = Guid.NewGuid();
+        var leaseDuration = TimeSpan.FromMinutes(2);
+        Guid environmentId;
+        long fence;
+        await using (var context = fixture.CreateDbContext())
+        {
+            await context.Database.MigrateAsync(cancellationToken);
+            environmentId = await SqlServerDatabaseFixture.GetIgDemoBrokerEnvironmentIdAsync(context, cancellationToken);
+            var store = new EfMarketCategoryInstrumentCycleStore(context, new FakeResolver(environmentId));
+            fence = Assert.IsType<long>(await store.TryAcquireLeaseAsync(environment, day, 0, 7, owner, now, leaseDuration, cancellationToken));
+            Assert.True(await store.TryBeginCategoryPrerequisiteAsync(environment, day, 0, owner, fence, now, cancellationToken));
+
+            var settings = await context.InstrumentCollectionSettings.SingleAsync(cancellationToken);
+            settings.ApprovedNonTradingDailyRequestAllowance = null;
+            await context.SaveChangesAsync(cancellationToken);
+            Assert.Equal(MarketCategoryInstrumentFailureCategory.AllowanceUnavailable,
+                await store.ReserveCycleBudgetAsync(environment, day, 0, owner, fence, now, 1, cancellationToken));
+            settings.ApprovedNonTradingDailyRequestAllowance = 1;
+            await context.SaveChangesAsync(cancellationToken);
+            Assert.Null(await store.ReserveCycleBudgetAsync(environment, day, 0, owner, fence, now, 1, cancellationToken));
+            Assert.Equal(MarketCategoryInstrumentFailureCategory.AllowanceExceeded,
+                await store.ReserveCycleBudgetAsync(environment, day, 0, owner, fence, now, 1, cancellationToken));
+            settings.ApprovedNonTradingDailyRequestAllowance = 0;
+            await context.SaveChangesAsync(cancellationToken);
+            Assert.Equal(MarketCategoryInstrumentFailureCategory.AllowanceZero,
+                await store.ReserveCycleBudgetAsync(environment, day, 0, owner, fence, now, 1, cancellationToken));
+            Assert.True(await store.CompleteCategoryPrerequisiteAsync(
+                environment, day, 0, owner, fence, now, false, "AllowanceZero", cancellationToken));
+        }
+
+        await using var retryContext = fixture.CreateDbContext();
+        var retryStore = new EfMarketCategoryInstrumentCycleStore(retryContext, new FakeResolver(environmentId));
+        var saved = await retryContext.InstrumentCollectionCycleStates.AsNoTracking().SingleAsync(cancellationToken);
+        Assert.Equal("Pending", saved.Outcome);
+        Assert.Equal("Pending", saved.CategoryPrerequisite);
+        Assert.Equal("AllowanceZero", saved.CategoryPrerequisiteSafeError);
+        Assert.Equal(1, saved.CategoryPrerequisiteAttempts);
+        Assert.Equal(1, saved.UsedRequestBudget);
+        Assert.Null(saved.LeaseOwner);
+        Assert.Null(await retryStore.GetLatestProgressAsync(environment, cancellationToken));
+
+        var retryOwner = Guid.NewGuid();
+        var retryTime = now.AddSeconds(30);
+        var retryFence = Assert.IsType<long>(await retryStore.TryAcquireLeaseAsync(
+            environment, day, 0, 7, retryOwner, retryTime, leaseDuration, cancellationToken));
+        Assert.True(retryFence > fence);
+        Assert.Null(await retryStore.TryAcquireLeaseAsync(
+            environment, day, 0, 7, Guid.NewGuid(), retryTime, leaseDuration, cancellationToken));
+        Assert.False(await retryStore.CompleteCategoryPrerequisiteAsync(
+            environment, day, 0, owner, fence, retryTime, true, null, cancellationToken));
+        Assert.True(await retryStore.TryBeginCategoryPrerequisiteAsync(environment, day, 0, retryOwner, retryFence, retryTime, cancellationToken));
+        Assert.Equal(2, (await retryContext.InstrumentCollectionCycleStates.AsNoTracking().SingleAsync(cancellationToken)).CategoryPrerequisiteAttempts);
+    }
+
     /// <summary>Trace: Market Category Instruments Work Item 4. Verifies a lease remains exclusive across independent SQL contexts and advances its fencing token after expiration, covering process restart and replica contention.</summary>
     [Fact]
     public async Task TryAcquireLeaseAsync_ShouldCoordinateAcrossFreshContexts_WhenAnotherReplicaOwnsSlot()
@@ -673,13 +812,17 @@ public sealed class MarketCategoryInstrumentSqlIntegrationTests(SqlServerDatabas
         new(epic, "Instrument", "INDEX", "Underlying", "-", 1m, true, 1m, 1_800_000_000_000,
             "TRADEABLE", 0, 100m, 101m, 102m, 99m, 1m, 1m, "12:00:00", 1);
 
-    private sealed class FakeResolver(Guid environmentId, string kind = "Demo", string endpointProfile = "IgDemo") : IAppliedBrokerEnvironmentContextResolver
+    private sealed class FakeResolver(
+        Guid environmentId, string kind = "Demo", string endpointProfile = "IgDemo", bool canAccessMarketData = false)
+        : IAppliedBrokerEnvironmentContextResolver
     {
         public Task<AppliedBrokerEnvironmentContext?> ResolveAppliedAsync(CancellationToken cancellationToken) =>
-            Task.FromResult<AppliedBrokerEnvironmentContext?>(new(environmentId, "IG", kind, "Active", "Available", endpointProfile, true));
+            Task.FromResult<AppliedBrokerEnvironmentContext?>(
+                new(environmentId, "IG", kind, "Active", "Available", endpointProfile, true, canAccessMarketData));
 
         public Task<AppliedBrokerEnvironmentContext?> ResolveAsync(Guid requestedBrokerEnvironmentId, CancellationToken cancellationToken) =>
-            Task.FromResult<AppliedBrokerEnvironmentContext?>(new(requestedBrokerEnvironmentId, "IG", kind, "Active", "Available", endpointProfile, true));
+            Task.FromResult<AppliedBrokerEnvironmentContext?>(
+                new(requestedBrokerEnvironmentId, "IG", kind, "Active", "Available", endpointProfile, true, canAccessMarketData));
     }
 
     private sealed class SequenceTimeProvider(params DateTimeOffset[] times) : TimeProvider

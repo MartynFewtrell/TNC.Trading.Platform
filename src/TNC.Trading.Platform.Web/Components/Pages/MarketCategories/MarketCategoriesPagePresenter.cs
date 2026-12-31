@@ -1,3 +1,5 @@
+using System.Net;
+using TNC.Trading.Platform.Application.Authentication;
 using TNC.Trading.Platform.Web.Authentication;
 
 namespace TNC.Trading.Platform.Web.Components.Pages;
@@ -5,8 +7,25 @@ namespace TNC.Trading.Platform.Web.Components.Pages;
 /// <summary>
 /// Coordinates saved market-category loading and operator interest updates.
 /// </summary>
-internal sealed class MarketCategoriesPagePresenter(PlatformApiClient platformApiClient)
+internal sealed class MarketCategoriesPagePresenter(
+    PlatformApiClient platformApiClient,
+    PlatformOperatorContextAccessor operatorContextAccessor,
+    TimeProvider? timeProvider = null)
 {
+    private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
+    private bool isRequesting;
+
+    public bool IsStale { get; private set; }
+    public string? InitialCatalogueError { get; private set; }
+    public bool CanRetry => !IsStale && !IsLoading && !isRequesting && InitialCatalogueError is null
+        && State is { HasSavedSnapshot: false, AppliedEnvironmentId: { } id, InitialCatalogueSetupReady: true,
+            InitialCatalogue: { State: "Failed", RetryEligible: true, RequestId: > 0 } }
+        && id != Guid.Empty;
+    public bool CanPoll => !IsStale && InitialCatalogueError is null
+        && State is { HasSavedSnapshot: false, AppliedEnvironmentId: { } id, InitialCatalogue.State:
+            "Queued" or "Running" or "WaitingForWindow" or "WaitingForAllowance" or "WaitingForSetup" }
+        && id != Guid.Empty;
+
     /// <summary>Gets the most recently saved market-category snapshot.</summary>
     public MarketCategoriesViewModel? State { get; private set; }
 
@@ -38,7 +57,9 @@ internal sealed class MarketCategoriesPagePresenter(PlatformApiClient platformAp
         Error = null;
         try
         {
-            State = await platformApiClient.GetMarketCategoriesAsync(cancellationToken);
+            var loaded = await platformApiClient.GetMarketCategoriesAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            State = loaded;
             await LoadCollectionStatusAsync(cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -54,6 +75,113 @@ internal sealed class MarketCategoriesPagePresenter(PlatformApiClient platformAp
         }
     }
 
+    public Task WaitForPollAsync(CancellationToken cancellationToken) =>
+        Task.Delay(State?.InitialCatalogue?.State is "Queued" or "Running"
+            ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(30), clock, cancellationToken);
+
+    public void MarkEnvironmentChanged()
+    {
+        IsStale = true;
+        InitialCatalogueError = "The applied environment changed. Reload Market categories to continue.";
+    }
+
+    public async Task RequestInitialCatalogueAsync(long? failedRequestId, Guid? displayedEnvironmentId, CancellationToken cancellationToken)
+    {
+        var state = State;
+        if (IsStale || IsLoading || isRequesting || state is not { HasSavedSnapshot: false, InitialCatalogueSetupReady: true,
+                AppliedEnvironmentId: { } environmentId } || environmentId == Guid.Empty || environmentId != displayedEnvironmentId
+            || (failedRequestId is null ? state.InitialCatalogue is not null
+                : !CanRetry || state.InitialCatalogue?.RequestId != failedRequestId))
+        {
+            return;
+        }
+
+        isRequesting = true;
+        try
+        {
+            var access = await operatorContextAccessor.GetCurrentAsync();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!access.IsAuthenticated || (failedRequestId is not null
+                    ? !access.Roles.Contains(PlatformAuthenticationDefaults.Roles.Operator, StringComparer.Ordinal)
+                    : !access.IsOperator))
+            {
+                return;
+            }
+
+            var result = await platformApiClient.RequestInitialMarketCatalogueAsync(environmentId, failedRequestId, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            // Only the saved GET can publish progress or the winning snapshot.
+            await ReadInitialCatalogueAsync(environmentId, cancellationToken);
+            if (result.Outcome == "SetupRequired" && !IsStale
+                && State is { HasSavedSnapshot: false } current
+                && (current.InitialCatalogue is null || current.InitialCatalogue.State == "Failed"))
+            {
+                State = current with { InitialCatalogueSetupReady = false };
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (PlatformApiException exception) when (exception.StatusCode == HttpStatusCode.Conflict)
+        {
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                MarkEnvironmentChanged();
+            }
+        }
+        catch (Exception exception) when (IsFirstLoadReadFailure(exception))
+        {
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                InitialCatalogueError = "Unable to request the initial market category download. Reload Market categories to check saved progress.";
+            }
+        }
+        finally
+        {
+            isRequesting = false;
+        }
+    }
+
+    public async Task PollInitialCatalogueAsync(CancellationToken cancellationToken)
+    {
+        if (!CanPoll || State?.AppliedEnvironmentId is not { } environmentId)
+        {
+            return;
+        }
+
+        try
+        {
+            await ReadInitialCatalogueAsync(environmentId, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception) when (IsFirstLoadReadFailure(exception))
+        {
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                InitialCatalogueError = "Unable to read saved download progress. Reload Market categories to continue.";
+            }
+        }
+    }
+
+    private async Task ReadInitialCatalogueAsync(Guid expectedEnvironmentId, CancellationToken cancellationToken)
+    {
+        var snapshot = await platformApiClient.GetMarketCategoriesAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (snapshot.AppliedEnvironmentId != expectedEnvironmentId)
+        {
+            MarkEnvironmentChanged();
+            return;
+        }
+
+        State = snapshot;
+    }
+
+    private static bool IsFirstLoadReadFailure(Exception exception) =>
+        exception is HttpRequestException or PlatformApiException or PlatformScopeChallengeRequiredException
+            or InvalidOperationException or System.Text.Json.JsonException or OperationCanceledException;
+
     /// <summary>Updates one category using the current environment-wide interest revision.</summary>
     public async Task SetInterestAsync(
         string categoryCode,
@@ -63,7 +191,7 @@ internal sealed class MarketCategoriesPagePresenter(PlatformApiClient platformAp
         CancellationToken cancellationToken)
     {
         var state = State;
-        if (SavingInterestCategoryCode is not null
+        if (IsStale || SavingInterestCategoryCode is not null
             || state?.AppliedEnvironmentId is not { } expectedEnvironmentId
             || expectedEnvironmentId == Guid.Empty
             || expectedEnvironmentId != displayedEnvironmentId
@@ -120,19 +248,33 @@ internal sealed class MarketCategoriesPagePresenter(PlatformApiClient platformAp
         }
     }
 
-    private async Task LoadCollectionStatusAsync(CancellationToken cancellationToken)
+    /// <summary>Reads the schedule and quota without changing the saved catalogue.</summary>
+    public async Task LoadCollectionStatusAsync(CancellationToken cancellationToken)
     {
+        if (IsStale || cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
         CollectionStatusError = null;
         try
         {
-            CollectionStatus = await platformApiClient.GetInstrumentCollectionStatusAsync(cancellationToken);
+            var status = await platformApiClient.GetInstrumentCollectionStatusAsync(cancellationToken);
+            if (!IsStale && !cancellationToken.IsCancellationRequested)
+            {
+                CollectionStatus = status;
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
         }
-        catch (Exception exception) when (exception is HttpRequestException or PlatformApiException or PlatformScopeChallengeRequiredException or InvalidOperationException)
+        catch (Exception exception) when (IsFirstLoadReadFailure(exception))
         {
-            CollectionStatusError = CreateErrorMessage("Unable to load collector status", exception);
+            if (!IsStale && !cancellationToken.IsCancellationRequested)
+            {
+                CollectionStatus = null;
+                CollectionStatusError = CreateErrorMessage("Unable to load collector status", exception);
+            }
         }
     }
 

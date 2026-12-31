@@ -108,6 +108,19 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
             windowEnd,
             applied!.EndpointProfile);
         await cycleStore.RecordMissedSlotsAsync(lease, decision.MissedSlotIndexes, cancellationToken).ConfigureAwait(false);
+        // Poll stable missing setup without creating a cycle or spending an attempt.
+        var setup = !configuration.Credentials.IsAuthenticationReady ? MarketCategoryPrerequisiteSetup.MissingCredentials
+            : frequency.ApprovedNonTradingDailyRequestAllowance switch
+            {
+                null => MarketCategoryPrerequisiteSetup.AllowanceUnavailable,
+                <= 0 => MarketCategoryPrerequisiteSetup.AllowanceZero,
+                _ => (MarketCategoryPrerequisiteSetup?)null
+            };
+        if (setup is { } missingSetup)
+        {
+            return WaitForSetup(missingSetup, nextWake);
+        }
+
         var fence = await cycleStore.TryAcquireLeaseAsync(lease, nowUtc, LeaseDuration, cancellationToken).ConfigureAwait(false);
         if (fence is null)
         {
@@ -123,17 +136,21 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
 
         try
         {
-            var prerequisiteSucceeded = await cycleStore.HasCompletedPrerequisiteAsync(lease, cancellationToken).ConfigureAwait(false)
-                || await RefreshCategoryPrerequisiteAsync(
-                lease,
-                configuration.TradingSchedule,
-                scheduleToken,
-                cancellationToken).ConfigureAwait(false);
-            if (!prerequisiteSucceeded)
+            if (!await cycleStore.HasCompletedPrerequisiteAsync(lease, cancellationToken).ConfigureAwait(false))
             {
-                await cycleStore.CompleteCycleAsync(lease, clock.GetUtcNow().ToUniversalTime(), "Failed", cancellationToken)
-                    .ConfigureAwait(false);
-                return new("CategoryPrerequisiteFailed", nextWake, 0, 1);
+                var prerequisite = await RefreshCategoryPrerequisiteAsync(
+                    lease, configuration.TradingSchedule, scheduleToken, cancellationToken).ConfigureAwait(false);
+                if (prerequisite.Setup is { } lateSetup)
+                {
+                    return WaitForSetup(lateSetup, nextWake);
+                }
+
+                if (!prerequisite.Succeeded)
+                {
+                    await cycleStore.CompleteCycleAsync(lease, clock.GetUtcNow().ToUniversalTime(), "Failed", cancellationToken)
+                        .ConfigureAwait(false);
+                    return new("CategoryPrerequisiteFailed", nextWake, 0, 1);
+                }
             }
 
             var categorySnapshot = await categorySnapshotStore.GetAsync(cancellationToken).ConfigureAwait(false);
@@ -237,7 +254,7 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
         }
     }
 
-    private async Task<bool> RefreshCategoryPrerequisiteAsync(
+    private async Task<(bool Succeeded, MarketCategoryPrerequisiteSetup? Setup)> RefreshCategoryPrerequisiteAsync(
         MarketCategoryInstrumentCycleLease lease,
         TradingScheduleConfiguration schedule,
         CancellationToken scheduleToken,
@@ -249,7 +266,7 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
                 || !await cycleStore.TryBeginCategoryPrerequisiteAsync(
                     lease, clock.GetUtcNow().ToUniversalTime(), cancellationToken).ConfigureAwait(false))
             {
-                return false;
+                return (false, null);
             }
 
             var request = new RefreshMarketCategoriesRequest(lease, scheduleToken);
@@ -257,12 +274,21 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
             if (response.Outcome is MarketCategoriesRefreshOutcome.Saved
                 && await CanContinueAsync(lease, schedule, scheduleToken, cancellationToken).ConfigureAwait(false))
             {
-                return await cycleStore.CompleteCategoryPrerequisiteAsync(
+                var completed = await cycleStore.CompleteCategoryPrerequisiteAsync(
                     lease,
                     clock.GetUtcNow().ToUniversalTime(),
                     true,
                     null,
                     cancellationToken).ConfigureAwait(false);
+                return (completed, null);
+            }
+
+            if (response.Outcome is MarketCategoriesRefreshOutcome.Failed { Setup: { } setup })
+            {
+                // The store records the cause and releases the lease in one fenced update.
+                await cycleStore.CompleteCategoryPrerequisiteAsync(
+                    lease, clock.GetUtcNow().ToUniversalTime(), false, setup.ToString(), cancellationToken).ConfigureAwait(false);
+                return (false, setup);
             }
 
             var failure = ToFailure(response.Outcome);
@@ -282,13 +308,13 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
                         lease, clock.GetUtcNow().ToUniversalTime(), LeaseDuration, cancellationToken).ConfigureAwait(false),
                     await IsAppliedEnvironmentUnchangedAsync(lease, cancellationToken).ConfigureAwait(false)))
             {
-                return false;
+                return (false, null);
             }
 
             await clock.DelayAsync(retryPolicy.GetBackoff(retry), scheduleToken).ConfigureAwait(false);
         }
 
-        return false;
+        return (false, null);
     }
 
     private async Task<CategoryOutcome> CollectCategoryAsync(
@@ -548,6 +574,12 @@ internal sealed class MarketCategoryInstrumentCycleCoordinator(
 
     private MarketCategoryInstrumentCycleResult Poll(string status, DateTimeOffset nowUtc, int completed, int failed) =>
         new(status, nowUtc.Add(ConfigurationRecheckInterval), completed, failed);
+
+    private MarketCategoryInstrumentCycleResult WaitForSetup(MarketCategoryPrerequisiteSetup setup, DateTimeOffset nextBoundary)
+    {
+        var recheck = clock.GetUtcNow().ToUniversalTime().Add(ConfigurationRecheckInterval);
+        return new($"WaitingForSetup:{setup}", recheck < nextBoundary ? recheck : nextBoundary, 0, 0);
+    }
 
     private sealed record CategoryOutcome(bool Succeeded, int ProviderPages, Guid? CollectionId, bool Contended = false);
 }

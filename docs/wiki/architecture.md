@@ -111,7 +111,8 @@ saved snapshots. Application owns the scheduled cycle coordinator, the queued
 request processor and its retry disposition. Infrastructure owns IG
 session/page transport and full-response validation, the SQL request store,
 leases/fencing, and persistence. The API hosts `MarketCategoryInstrumentCollector`,
-which runs the scheduled and queued loops as independent scoped ticks, and
+which runs scheduled, queued instrument, and first-load catalogue processing
+as independent scoped ticks, and
 exposes protected use cases; Web renders saved data and writes operator intent
 or queue commands only. Category refresh and instrument acquisition run only
 for the supported applied IG market-data environment inside its configured
@@ -134,6 +135,15 @@ the claimed category catalogue revision, and a release after a catalogue
 change requeues the request with reason `CatalogueChanged`. Catalogue removal marks
 active requests `Removed` and retains terminal history; a returning selected
 category can be queued again by reconciliation. Request rows are not deleted.
+
+`InitialMarketCatalogueRequests` is a separate SQL queue keyed by broker
+environment with at most one active first-load attempt per environment. It
+does not change instrument-request uniqueness. The collector uses an
+expiring fenced claim, the existing category refresh handler and shared
+request allowance. First-load publication takes the same per-environment
+catalogue lock as scheduled and manual refresh. It checks that the claim is
+still current and that no snapshot has been saved, then commits the catalogue
+and request completion together. See [runtime behavior](runtime-behavior.md#initial-catalogue-collection).
 
 The relational model separates mutable catalogue/current state from retained
 history. `MarketCategoryInstrumentEntity` is the current versioned page source;

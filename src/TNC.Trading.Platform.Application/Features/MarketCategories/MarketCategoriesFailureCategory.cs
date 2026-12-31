@@ -12,5 +12,6 @@ public enum MarketCategoriesFailureCategory
     Rejected,
     Transient,
     AllowanceExceeded,
-    ScheduleClosed
+    ScheduleClosed,
+    AllowanceTooSmall
 }

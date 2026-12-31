@@ -236,6 +236,21 @@ internal sealed class PlatformApiClient(HttpClient httpClient, PlatformAccessTok
             ?? throw new InvalidOperationException("Market categories response was empty.");
     }
 
+    /// <summary>Requests a first download (or explicit retry) for the displayed environment.</summary>
+    public async Task<InitialMarketCatalogueAdmissionViewModel> RequestInitialMarketCatalogueAsync(
+        Guid expectedEnvironmentId, long? failedRequestId, CancellationToken cancellationToken)
+    {
+        using var request = await CreateAuthorizedRequestAsync(HttpMethod.Post,
+            "/api/platform/market-categories/initial-catalogue", [PlatformAuthenticationDefaults.Scopes.Operator], cancellationToken);
+        request.Content = failedRequestId is null
+            ? JsonContent.Create(new { ExpectedEnvironmentId = expectedEnvironmentId, Retry = false }, options: JsonOptions)
+            : JsonContent.Create(new { ExpectedEnvironmentId = expectedEnvironmentId, Retry = true, FailedRequestId = failedRequestId }, options: JsonOptions);
+        using var response = await httpClient.SendAsync(request, cancellationToken);
+        await EnsureSuccessStatusCodeAsync(response, cancellationToken);
+        return await response.Content.ReadFromJsonAsync<InitialMarketCatalogueAdmissionViewModel>(JsonOptions, cancellationToken)
+            ?? throw new InvalidOperationException("Initial catalogue admission response was empty.");
+    }
+
     /// <summary>Refreshes and saves market categories for an Operator.</summary>
     public async Task<MarketCategoriesViewModel> RefreshMarketCategoriesAsync(CancellationToken cancellationToken)
     {

@@ -24,6 +24,12 @@ internal interface IMarketCategoryInstrumentRequestBudget
         MarketCategoryInstrumentRequestBudgetContext context,
         CancellationToken cancellationToken);
 
+    /// <summary>Reserves a scheduled catalogue call, retaining the cause of any budget denial.</summary>
+    async Task<MarketCategoryInstrumentFailureCategory?> ReserveScheduledCatalogueCallAsync(
+        BrokerEnvironmentKind environment, MarketCategoryInstrumentRequestBudgetContext context, CancellationToken cancellationToken) =>
+        await TryReserveAsync(environment, context, cancellationToken).ConfigureAwait(false)
+            ? null : MarketCategoryInstrumentFailureCategory.AllowanceExceeded;
+
     /// <summary>Charges a call and returns the deadline of that admission, not a cached claim expiry.</summary>
     async Task<DateTimeOffset?> TryAdmitInstrumentCallAsync(
         BrokerEnvironmentKind environment, MarketCategoryInstrumentRequestBudgetContext context,

@@ -58,11 +58,45 @@ does not call IG while saving, and the background collector processes the
 request inside the trading window and allowance. Clearing interest stops
 future scheduled collection but does not cancel a request already queued.
 Each category row shows its saved request status, such as queued, waiting, or
-failed; the list does not poll in the background.
+failed; the list does not poll per-category requests in the background.
+
+### First catalogue download
+
+When no catalogue has been saved for the applied environment, opening the
+interactive Market Categories page as an Operator or Administrator requests
+the first download. The page does not request work if IG credentials or a
+positive daily request allowance are missing. It shows **Setup required**
+instead; finish configuration and reopen the page. A Viewer waits for an
+operator unless a saved request already exists, in which case the Viewer can
+follow its progress without starting or retrying work.
+
+- **Downloading** means the request is queued or running.
+- **Waiting for the trading window** shows the next opening when one is
+  known. **Waiting for the shared daily request allowance** means setup is
+  present but the collector cannot use enough allowance now. The request
+  can resume in an eligible trading window when allowance is available.
+- If the configured daily allowance is **too small for the download**, an
+  Operator or Administrator should review and increase the approved
+  allowance in Configuration. A daily reset alone will not help. The saved
+  request waits for setup without offering a retry, and Viewers see only
+  that an operator needs to complete setup.
+- **Retry download** is shown only to a user with the Operator role, for a
+  safe eligible failure with setup ready. Administrator alone is not enough.
+  Reopening the page does not retry a failure. If the displayed failure is
+  no longer current, the page reads the latest saved state instead.
+
+The page checks saved progress until it reaches a result, the applied
+environment changes, or you leave. Leaving does not cancel saved work.
+A saved catalogue, even an empty one, is shown in the normal table and never
+triggers first-load work. When the first saved catalogue arrives, the table
+appears without waiting for the schedule and quota to refresh.
+See [the first-load API](api-reference.md#first-catalogue-download).
+
+### Saved catalogue and instrument browsing
 
 The Instrument collection and Saved categories panels can each be collapsed
-or expanded; both start open. Instrument collection places the next scheduled
-check beside the daily request quota when space permits. If no allowance is
+or expanded; both start open. Instrument collection places the schedule
+beside the daily request quota when space permits. If no allowance is
 configured, it explains that collection is paused. The panel does not display
 the internal collector state or scheduling reason.
 
@@ -454,6 +488,16 @@ environment; the allowance is shared across category, session, and instrument
 HTTP requests and is not equivalent to the frequency setting. Setting the
 allowance to zero pauses provider requests. Leaving it unset also leaves the
 collector paused. Saving settings does not fetch provider data.
+
+If scheduled collection is waiting for setup, check that usable IG
+credentials and a positive approved allowance are saved for the applied
+environment. The collector can resume in the current slot on its next check
+if the slot is still eligible and has attempts left; no slot reset is needed
+for missing setup. If a configured allowance is already spent, that is not
+a setup pause. **Due now** means the schedule is due, not that setup is
+complete or collection has finished.
+A future time marks the next scheduled boundary; check the saved outcome for
+work that is already running, pending, or failed.
 
 The worker starts only for a supported applied IG market-data environment and
 inside its configured active schedule. It refreshes categories first, then

@@ -11,4 +11,6 @@ internal sealed record GetMarketCategoriesWithInterestResponse(
     IReadOnlyList<MarketCategoryInstrumentInterest> Interests,
     MarketCategoryInstrumentCollectionStatus? CollectionStatus,
     Guid? AppliedEnvironmentId = null,
-    IReadOnlyList<MarketCategoryInstrumentSavedStatus>? SavedStatuses = null);
+    IReadOnlyList<MarketCategoryInstrumentSavedStatus>? SavedStatuses = null,
+    InitialMarketCatalogueStatus? InitialCatalogue = null,
+    bool? InitialCatalogueSetupReady = null);

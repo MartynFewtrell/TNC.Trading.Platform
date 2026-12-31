@@ -10,6 +10,72 @@ public sealed class MarketCategoryCollectionSyntheticIntegrationTests(SyntheticT
 {
     private const string ListPath = "/api/platform/market-categories";
 
+    /// <summary>
+    /// Plan steps 3.1.1 and 3.1.3: exercise hosted authentication, JSON binding and admission
+    /// against a fresh applied environment. Zero allowance and no credentials keep this provider-free.
+    /// </summary>
+    [Fact]
+    public async Task RequestInitialCatalogue_ShouldEnforceRoleBindingAndSetup_WhenEnvironmentHasNoSnapshot()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var token = timeout.Token;
+        using var client = fixture.CreateApiClient();
+        await using var db = await fixture.OpenDisposableDatabaseAsync(token);
+        using var readApplied = db.CreateCommand();
+        readApplied.CommandText = "SELECT AppliedBrokerEnvironmentId FROM BrokerEnvironmentSelections WHERE SelectionId = 1;";
+        var original = await readApplied.ExecuteScalarAsync(token);
+        var environmentId = Guid.NewGuid();
+        const string Apply = "UPDATE BrokerEnvironmentSelections SET AppliedBrokerEnvironmentId = @id WHERE SelectionId = 1;";
+
+        try
+        {
+            using var seed = db.CreateCommand();
+            seed.CommandText = """
+                INSERT INTO BrokerEnvironments
+                    (BrokerEnvironmentId, Name, NormalizedName, Provider, Kind, Lifecycle, Availability, EndpointProfile, CreatedAtUtc, UpdatedAtUtc)
+                VALUES (@id, CONVERT(nvarchar(36), @id), CONVERT(nvarchar(36), @id), 'IG', 'Demo', 'Active', 'Available', 'IgDemo', SYSUTCDATETIME(), SYSUTCDATETIME());
+                INSERT INTO InstrumentCollectionSettings
+                    (BrokerEnvironmentId, CurrentUpdatesPerDay, ApprovedNonTradingDailyRequestAllowance) VALUES (@id, 1, 0);
+                """ + "\n" + Apply;
+            seed.Parameters.AddWithValue("@id", environmentId);
+            await seed.ExecuteNonQueryAsync(token);
+
+            using var forbidden = await PostAsync("Viewer", "platform.viewer", retry: false);
+            Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+
+            using var valid = await PostAsync("Operator", "platform.operator", retry: false);
+            Assert.Equal(HttpStatusCode.OK, valid.StatusCode);
+            using var admission = JsonDocument.Parse(await valid.Content.ReadAsStringAsync(token));
+            Assert.Equal("SetupRequired", admission.RootElement.GetProperty("outcome").GetString());
+            Assert.Equal(JsonValueKind.Null, admission.RootElement.GetProperty("status").ValueKind);
+
+            using var invalid = await PostAsync("Operator", "platform.operator", retry: true);
+            Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+            using var problem = JsonDocument.Parse(await invalid.Content.ReadAsStringAsync(token));
+            Assert.True(problem.RootElement.GetProperty("errors").TryGetProperty("FailedRequestId", out _));
+
+            using var readRequests = db.CreateCommand();
+            readRequests.CommandText = "SELECT COUNT(*) FROM InitialMarketCatalogueRequests WHERE BrokerEnvironmentId = @id;";
+            readRequests.Parameters.AddWithValue("@id", environmentId);
+            Assert.Equal(0, (int)(await readRequests.ExecuteScalarAsync(token))!);
+        }
+        finally
+        {
+            using var restore = db.CreateCommand();
+            restore.CommandText = Apply;
+            restore.Parameters.Add("@id", System.Data.SqlDbType.UniqueIdentifier).Value = original ?? DBNull.Value;
+            await restore.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+
+        async Task<HttpResponseMessage> PostAsync(string role, string scope, bool retry)
+        {
+            using var request = TestJwtTokenFactory.CreateAuthenticatedRequest(HttpMethod.Post, $"{ListPath}/initial-catalogue",
+                $"fixture-{role}", [role], [scope]);
+            request.Content = JsonContent.Create(new { expectedEnvironmentId = environmentId, retry });
+            return await client.SendAsync(request, token);
+        }
+    }
+
     [Fact]
     public async Task SavedReadsAndOperatorCommands_RespectRolesContextAndZeroAllowance()
     {

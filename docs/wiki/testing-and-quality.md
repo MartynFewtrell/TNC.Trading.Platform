@@ -96,6 +96,37 @@ preserve saved data, configuration frequency/allowance submission, quota and
 pause presentation, SQL-only page navigation, empty/never-collected states,
 stale-snapshot reload, and snapshot-price disclaimers.
 
+First-load catalogue coverage uses fixed-clock Application tests for setup,
+window and allowance waits, environment changes, guarded completion, and safe
+failure. `InitialMarketCatalogueRequestSqlIntegrationTests` uses the
+Docker-backed SQL fixture to cover migration from the previous schema,
+concurrent admission and claim fencing, fresh-context recovery, environment
+scoping, shared allowance, and preservation of a scheduled catalogue.
+`InitialMarketCatalogueEndpointTests` checks role/intent authorization,
+the expected environment, setup versus configured allowance, idempotent
+admission outcome mapping, and safe saved status. `InitialMarketCatalogueTests`
+uses scripted API responses and a controlled clock to check POST counts and
+payloads, role-specific guidance for too-small and temporarily spent
+allowance, Operator-only retry, polling cadence, and terminal and
+environment/disposal cancellation. It checks that a saved-empty catalogue
+counts as saved and that the first saved table appears before the one-time
+schedule and quota update, with an explicit due-now label and no more polling.
+The synthetic-token hosted API test checks real HTTP auth and JSON binding:
+a Viewer is forbidden, an Operator with missing setup receives `SetupRequired`
+without a persisted request, and a retry missing `failedRequestId` is rejected.
+See the [first-load API](api-reference.md#first-catalogue-download).
+The API and Web unit checks do not prove SQL durability; the SQL fixture
+covers that boundary. None of these tests calls live IG.
+
+Fixed-clock scheduled collection tests distinguish missing credentials,
+unset and zero allowance, ordinary exhaustion, and an unsupported
+environment. They cover setup recovery in the same slot, preserved attempt
+limits and no duplicate work once the slot is observed. Status tests cover
+due-now timing, saved running, pending and terminal outcomes, and the next
+opening before or after the trading window. Controlled gateway and SQL
+fixture tests check cause propagation, retained charges, and fenced recovery
+of a slot left pending by a setup change.
+
 Queued on-demand collection adds the following coverage:
 
 - `MarketCategoryInstrumentRequestSqlIntegrationTests` upgrades from the
