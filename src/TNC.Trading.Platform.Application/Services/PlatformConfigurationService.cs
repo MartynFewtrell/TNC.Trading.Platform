@@ -10,6 +10,9 @@ internal sealed class PlatformConfigurationService(IPlatformConfigurationStore s
     public Task<PlatformConfigurationSnapshot> GetCurrentAsync(CancellationToken cancellationToken) =>
         store.GetCurrentAsync(cancellationToken);
 
+    public Task<TradingScheduleConfiguration> ReadTradingScheduleAsync(CancellationToken cancellationToken) =>
+        store.ReadTradingScheduleAsync(cancellationToken);
+
     public Task<PlatformConfigurationSnapshot> GetRuntimeAsync(
         PlatformEnvironmentKind? platformEnvironment,
         BrokerEnvironmentKind? brokerEnvironment,

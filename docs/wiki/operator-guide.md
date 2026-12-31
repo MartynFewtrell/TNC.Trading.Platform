@@ -31,7 +31,7 @@ The left navigation still changes based on the signed-in operator role.
 | `/status` | Runtime status, trading-schedule state, auth state, current IG login state, latest successful non-secret payload details, and recent auth events. |
 | `/ig-login/history` | Retained daily first-successful non-secret IG login payloads within the 90-day retention window. Distinct from the current-state latest payload on `/status`. |
 | `/market-categories` | Browse the saved category catalogue, review shared interest and collector status, and manage interest as an Operator. |
-| `/market-categories/{CategoryCode}/instruments` | Viewer-protected, paged browsing of the saved instrument snapshot for the exact category code. |
+| `/market-categories/{CategoryCode}/instruments` | Viewer-protected, paged browsing of the saved instrument snapshot for the exact category code, with saved collection status and Operator/Administrator preview and retry. |
 | `/configuration` | Operator-managed configuration, notification settings, trading-schedule values, and write-only IG credential updates. |
 | `/administration/broker-environments` | Administrator-only broker catalog. Shows each environment's lifecycle and availability, supports credential replacement, and provides recovery guidance when the required catalog is empty. |
 | `/administration/authentication` | Administrator-only summary of the configured auth provider, role claim type, and protected API audience. |
@@ -52,8 +52,13 @@ accessible, visually unlabelled checkbox for each current
 category. Interest is shared across operators in the applied broker
 environment, starts unchecked for a new category, and is saved with a shared
 revision. A revision conflict keeps the saved selection visible and asks the
-Operator to reload before another edit. Changing interest does not immediately
-collect provider data.
+Operator to reload before another edit. Selecting a category also queues a
+one-off collection request for it (unless one is already active); the API
+does not call IG while saving, and the background collector processes the
+request inside the trading window and allowance. Clearing interest stops
+future scheduled collection but does not cancel a request already queued.
+Each category row shows its saved request status, such as queued, waiting, or
+failed; the list does not poll in the background.
 
 The Instrument collection and Saved categories panels can each be collapsed
 or expanded; both start open. Instrument collection places the next scheduled
@@ -67,7 +72,7 @@ again if IG lists the category later. `Non-tradeable` is provider metadata,
 not a decision about trading permissions.
 
 Select a category code to open `/market-categories/{CategoryCode}/instruments`.
-The page reads the saved, versioned SQL snapshot only, and is protected for
+The page reads instruments only from the saved, versioned SQL snapshot, and is protected for
 Viewers as well as Operators. It distinguishes not-yet-collected from a
 successfully completed empty snapshot. Collection and retrieval times use the
 same local short date/time format as the scheduled check and account details;
@@ -81,6 +86,38 @@ next-page cursor exists, it shows a lower bound (for example,
 `Page 1 of at least 2`) because the API does not provide a total page count. If a
 worker publishes a newer snapshot while browsing, the stale-cursor warning
 retains the visible page and offers a reload from the first page.
+
+When an Operator or Administrator opens a category that has no saved snapshot
+and no known request, the page sends one preview request for it. The preview
+is a one-off collection: it spends the shared daily request allowance like
+any other collection, does not select the category's interest, and does not
+add the category to scheduled refreshes. Viewers, already collected or
+complete-empty categories, and categories with an existing request only read
+saved data; the page never sends a preview while prerendering or polling.
+
+While a request is queued or running, the page shows an indeterminate
+progress indicator with status text. A waiting or failed request is explained
+in an alert, with the next eligible time when one applies:
+
+- **Waiting for the trading window** means collection resumes after the next
+  window opening.
+- **Waiting for the daily allowance** means today's remaining allowance is
+  too small; it resumes on the next trading day. If the allowance is unset or
+  zero, the alert asks you to check the allowance in Configuration.
+- **Failed** shows a safe reason, for example that the category needs more
+  than the configured daily allowance or could not finish within a full
+  trading window.
+
+The page polls saved data at a bounded interval (a few seconds while queued
+or running, at least 15 seconds and at most 60 seconds while waiting), stops
+on completion, failure, navigation, or an environment change, and loads the
+saved SQL result after success. A failure keeps the last usable snapshot
+visible and is not retried automatically. Operators and Administrators see
+**Retry** only for an eligible failed request; retry queues a new attempt and
+spends allowance when it runs. A failure caused by an allowance smaller than
+the category needs becomes retryable only after the configured allowance is
+large enough. If the applied environment changes, preview, retry, and
+interest writes are rejected and the page asks you to reload.
 
 Bid and offer values are saved provider snapshot values, not live prices,
 streaming quotes, or trading instructions. The provider's `updateTime` is
@@ -421,7 +458,11 @@ collector paused. Saving settings does not fetch provider data.
 The worker starts only for a supported applied IG market-data environment and
 inside its configured active schedule. It refreshes categories first, then
 collects only selected categories still present in that catalogue. Missed
-slots are gaps rather than after-hours catch-up. The UI reports safe status
+slots are gaps rather than after-hours catch-up. Queued one-off requests from
+interest selection, preview, and retry share the same window and allowance.
+There is no fixed per-category page or instrument limit; a category whose
+complete collection needs more requests than the approved daily allowance
+fails until the allowance is raised. The UI reports safe status
 for unsupported context, schedule closure, quota exhaustion, provider
 unavailability, or invalid/incomplete data without showing payloads or
 credentials.

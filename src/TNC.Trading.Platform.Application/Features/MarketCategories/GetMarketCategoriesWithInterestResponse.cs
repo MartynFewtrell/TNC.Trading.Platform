@@ -9,4 +9,6 @@ internal sealed record GetMarketCategoriesWithInterestResponse(
     MarketCategorySnapshot? Snapshot,
     long InterestRevision,
     IReadOnlyList<MarketCategoryInstrumentInterest> Interests,
-    MarketCategoryInstrumentCollectionStatus? CollectionStatus);
+    MarketCategoryInstrumentCollectionStatus? CollectionStatus,
+    Guid? AppliedEnvironmentId = null,
+    IReadOnlyList<MarketCategoryInstrumentSavedStatus>? SavedStatuses = null);

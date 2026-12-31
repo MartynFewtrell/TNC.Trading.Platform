@@ -11,7 +11,8 @@ internal sealed class GetMarketCategoriesWithInterestHandler(
     IMarketCategoryInstrumentStatusReader statusReader,
     PlatformConfigurationService configurationService,
     TradingScheduleGate scheduleGate,
-    TimeProvider timeProvider)
+    TimeProvider timeProvider,
+    IMarketCategoryInstrumentCollectionRequestStore requestStore)
 {
     public async Task<GetMarketCategoriesWithInterestResponse> HandleAsync(
         GetMarketCategoriesWithInterestRequest request,
@@ -24,11 +25,13 @@ internal sealed class GetMarketCategoriesWithInterestHandler(
             return new(false, null, null, 0, [], null);
         }
 
-        var configuration = await configurationService.GetRuntimeAsync(null, environment, cancellationToken).ConfigureAwait(false);
-        var tradingDay = scheduleGate.GetTradingDay(configuration.TradingSchedule, timeProvider.GetUtcNow());
-        var categorySnapshot = await categorySnapshotStore.GetAsync(cancellationToken).ConfigureAwait(false);
-        var interest = await interestReader.ReadAsync(environment, cancellationToken).ConfigureAwait(false);
-        var status = await statusReader.ReadAsync(environment, tradingDay, cancellationToken).ConfigureAwait(false);
-        return new(true, environment, categorySnapshot, interest.Revision, interest.Interests, status);
+        var schedule = await configurationService.ReadTradingScheduleAsync(cancellationToken).ConfigureAwait(false);
+        var tradingDay = scheduleGate.GetTradingDay(schedule, timeProvider.GetUtcNow());
+        var id = applied.BrokerEnvironmentId;
+        var categorySnapshot = await categorySnapshotStore.GetAsync(id, cancellationToken).ConfigureAwait(false);
+        var interest = await interestReader.ReadAsync(id, environment, cancellationToken).ConfigureAwait(false);
+        var status = await statusReader.ReadAsync(id, environment, tradingDay, cancellationToken).ConfigureAwait(false);
+        var saved = await requestStore.ReadSavedAsync(id, null, cancellationToken).ConfigureAwait(false);
+        return new(true, environment, categorySnapshot, interest.Revision, interest.Interests, status, id, saved);
     }
 }

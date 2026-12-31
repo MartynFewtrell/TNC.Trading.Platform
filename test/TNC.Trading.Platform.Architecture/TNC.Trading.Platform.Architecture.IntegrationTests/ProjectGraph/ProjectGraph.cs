@@ -16,5 +16,6 @@ public sealed class ProjectGraph
 
     public IReadOnlyDictionary<string, ProjectNode> Nodes => nodes;
 
-    public static string NormalizePath(string path) => Path.GetFullPath(path).Replace('\\', '/');
+    public static string NormalizePath(string path) =>
+        Path.GetFullPath(path.Replace('\\', '/')).Replace('\\', '/');
 }

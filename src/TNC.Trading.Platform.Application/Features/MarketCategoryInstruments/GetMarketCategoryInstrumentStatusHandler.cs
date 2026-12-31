@@ -24,8 +24,8 @@ internal sealed class GetMarketCategoryInstrumentStatusHandler(
             return new(false, null, null, null, false, null, null, "UnsupportedAppliedEnvironment");
         }
 
-        var configuration = await configurationService.GetRuntimeAsync(null, environment, cancellationToken).ConfigureAwait(false);
-        var tradingDay = scheduleGate.GetTradingDay(configuration.TradingSchedule, clock.GetUtcNow());
+        var schedule = await configurationService.ReadTradingScheduleAsync(cancellationToken).ConfigureAwait(false);
+        var tradingDay = scheduleGate.GetTradingDay(schedule, clock.GetUtcNow());
         MarketCategoryInstrumentFrequency frequency;
         try
         {
@@ -41,7 +41,7 @@ internal sealed class GetMarketCategoryInstrumentStatusHandler(
             true,
             true,
             environment,
-            configuration.TradingSchedule,
+            schedule,
             frequency,
             previousProgress));
         var effectiveFrequency = frequency.ForTradingDay(tradingDay);
@@ -53,7 +53,7 @@ internal sealed class GetMarketCategoryInstrumentStatusHandler(
             collectionStatus,
             decision.IsDue,
             decision.SlotIndex,
-            schedulePolicy.GetNextWakeUpUtc(configuration.TradingSchedule, effectiveFrequency),
+            schedulePolicy.GetNextWakeUpUtc(schedule, effectiveFrequency),
             decision.BlockReason?.ToString());
     }
 }

@@ -19,6 +19,18 @@ internal sealed class EfMarketCategoryInstrumentStatusReader(
             appliedBrokerEnvironment,
             cancellationToken,
             requireExecutable: false).ConfigureAwait(false);
+        return await ReadCoreAsync(environmentId, appliedBrokerEnvironment, tradingDay, includeNeverCollected: false, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public Task<MarketCategoryInstrumentCollectionStatus> ReadAsync(
+        Guid environmentId, BrokerEnvironmentKind appliedBrokerEnvironment, DateOnly tradingDay, CancellationToken cancellationToken) =>
+        ReadCoreAsync(environmentId, appliedBrokerEnvironment, tradingDay, includeNeverCollected: true, cancellationToken);
+
+    private async Task<MarketCategoryInstrumentCollectionStatus> ReadCoreAsync(
+        Guid environmentId, BrokerEnvironmentKind appliedBrokerEnvironment, DateOnly tradingDay, bool includeNeverCollected,
+        CancellationToken cancellationToken)
+    {
         var cycle = await dbContext.InstrumentCollectionCycleStates.AsNoTracking()
             .Where(item => item.BrokerEnvironmentId == environmentId && item.TradingDay == tradingDay)
             .OrderByDescending(item => item.ScheduledSlot)
@@ -42,22 +54,32 @@ internal sealed class EfMarketCategoryInstrumentStatusReader(
             .Where(item => item.BrokerEnvironmentId == environmentId)
             .Select(item => (DateTimeOffset?)item.LastRefreshedAtUtc)
             .SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
-        var currentSnapshots = await dbContext.MarketCategoryInstrumentCatalogStates.AsNoTracking()
-            .Where(item => item.BrokerEnvironmentId == environmentId)
-            .Select(item => new { item.CategoryCode, item.LastRefreshedAtUtc })
+        var currentCategories = await (
+            from category in dbContext.MarketCategories.AsNoTracking()
+            where category.BrokerEnvironmentId == environmentId
+            join snapshot in dbContext.MarketCategoryInstrumentCatalogStates.AsNoTracking()
+                on new { category.BrokerEnvironmentId, CategoryCode = category.Code }
+                equals new { snapshot.BrokerEnvironmentId, snapshot.CategoryCode } into snapshots
+            from snapshot in snapshots.DefaultIfEmpty()
+            where includeNeverCollected || snapshot != null
+            select new { CategoryCode = category.Code, LastRefreshedAtUtc = (DateTimeOffset?)snapshot.LastRefreshedAtUtc })
             .ToListAsync(cancellationToken).ConfigureAwait(false);
         var attempts = await dbContext.InstrumentCollectionCategoryAttempts.AsNoTracking()
             .Where(item => item.BrokerEnvironmentId == environmentId && item.TradingDay == tradingDay)
             .ToListAsync(cancellationToken).ConfigureAwait(false);
 
-        var categories = currentSnapshots
+        var latestAttempts = attempts.ToLookup(item => item.CategoryCode, StringComparer.Ordinal);
+        var categories = currentCategories
             .OrderBy(item => item.CategoryCode, StringComparer.Ordinal)
             .Select(snapshot =>
             {
-                var latestAttempt = attempts
-                    .Where(item => string.Equals(item.CategoryCode, snapshot.CategoryCode, StringComparison.Ordinal))
+                var latestAttempt = latestAttempts[snapshot.CategoryCode]
                     .OrderByDescending(item => item.ScheduledSlot)
                     .FirstOrDefault();
+                if (includeNeverCollected && latestAttempt?.SafeError is not null && snapshot.LastRefreshedAtUtc > latestAttempt.UpdatedAtUtc)
+                {
+                    latestAttempt = null;
+                }
                 return new MarketCategoryInstrumentCategoryStatus(
                     snapshot.CategoryCode,
                     snapshot.LastRefreshedAtUtc,

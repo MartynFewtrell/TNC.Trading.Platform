@@ -65,11 +65,93 @@ public sealed class GetMarketCategoryInstrumentPageHandlerTests
         Assert.Equal(MarketCategoryInstrumentPageReadStatus.StaleCursor, stalePage.Status);
     }
 
-    private static GetMarketCategoryInstrumentPageHandler CreateHandler(SnapshotReader reader) =>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HandleAsync_ShouldReturnPublishedPage_WhenCollectionSucceedsAfterFirstPageRead(bool hasLastGoodPage)
+    {
+        var (reader, requests, publishedPage) = CreatePublicationRace(hasLastGoodPage);
+        var handler = CreateHandler(reader, requests);
+
+        var response = await handler.HandleAsync(new("FX", 50, null, null, null, null), CancellationToken.None);
+
+        Assert.Equal(MarketCategoryInstrumentPageReadStatus.Page, response.Status);
+        Assert.Same(publishedPage, response.Page);
+        Assert.Equal(MarketCategoryInstrumentRequestState.Succeeded, response.Saved?.Request?.State);
+        Assert.Equal(2, reader.ReadCount);
+        Assert.Equal(response.AppliedEnvironmentId, reader.LastRequest?.AppliedEnvironmentId);
+        Assert.Equal(response.AppliedEnvironmentId, requests.LastEnvironmentId);
+    }
+
+    [Fact]
+    public async Task HandleAsync_ShouldKeepLastGoodPageAndRunningStatus_WhenCollectionHasNotPublished()
+    {
+        var (reader, requests, _) = CreatePublicationRace(hasLastGoodPage: true);
+        reader.AfterRead = null;
+        var previousPage = reader.Page;
+        var handler = CreateHandler(reader, requests);
+
+        var response = await handler.HandleAsync(new("FX", 50, null, null, null, null), CancellationToken.None);
+
+        Assert.Equal(MarketCategoryInstrumentPageReadStatus.Page, response.Status);
+        Assert.Same(previousPage, response.Page);
+        Assert.Equal(MarketCategoryInstrumentRequestState.Running, response.Saved?.Request?.State);
+        Assert.Equal(1, reader.ReadCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HandleAsync_ShouldNotReturnOldPageWithSuccess_WhenTheFollowUpPageIsUnavailable(bool useCursor)
+    {
+        var (reader, requests, _) = CreatePublicationRace(hasLastGoodPage: true);
+        if (!useCursor)
+        {
+            // Model a second snapshot change invalidating the unversioned follow-up read.
+            reader.AfterRead += () => reader.Page = null;
+        }
+        var handler = CreateHandler(reader, requests);
+        var request = useCursor
+            ? new GetMarketCategoryInstrumentPageRequest("FX", 50, 5, "FX", "EPIC", "Demo")
+            : new GetMarketCategoryInstrumentPageRequest("FX", 50, null, null, null, null);
+
+        var response = await handler.HandleAsync(request, CancellationToken.None);
+
+        Assert.Equal(useCursor ? MarketCategoryInstrumentPageReadStatus.StaleCursor
+            : MarketCategoryInstrumentPageReadStatus.SnapshotUnavailable, response.Status);
+        Assert.Null(response.Page);
+        Assert.Null(response.Saved);
+        Assert.Equal(2, reader.ReadCount);
+        Assert.Equal(request.CursorSnapshotVersion, reader.LastRequest?.SnapshotVersion);
+        Assert.Equal(request.CursorAfterEpic, reader.LastRequest?.AfterEpic);
+    }
+
+    private static (SnapshotReader Reader, RequestStore Requests, MarketCategoryInstrumentSnapshotPage PublishedPage)
+        CreatePublicationRace(bool hasLastGoodPage)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var reader = new SnapshotReader { Page = hasLastGoodPage ? new(5, now, [], "EPIC") : null };
+        var requests = new RequestStore
+        {
+            Saved = new("FX", true, reader.Page?.SnapshotVersion, reader.Page?.LastRetrievedAtUtc,
+                new(MarketCategoryInstrumentRequestState.Running, null, null, null))
+        };
+        var publishedPage = new MarketCategoryInstrumentSnapshotPage(hasLastGoodPage ? 6 : 1, now.AddSeconds(1), [], null);
+        reader.AfterRead = () =>
+        {
+            reader.Page = publishedPage;
+            requests.Saved = new("FX", true, publishedPage.SnapshotVersion, publishedPage.LastRetrievedAtUtc,
+                new(MarketCategoryInstrumentRequestState.Succeeded, null, null, null));
+        };
+        return (reader, requests, publishedPage);
+    }
+
+    private static GetMarketCategoryInstrumentPageHandler CreateHandler(SnapshotReader reader, RequestStore? requests = null) =>
         new(
             new AppliedEnvironmentResolver(),
             new CategoryStore(),
-            reader);
+            reader,
+            requests);
 
     private sealed class AppliedEnvironmentResolver : IAppliedBrokerEnvironmentContextResolver
     {
@@ -102,6 +184,7 @@ public sealed class GetMarketCategoryInstrumentPageHandlerTests
         public int ReadCount { get; private set; }
         public MarketCategoryInstrumentSnapshotPageRequest? LastRequest { get; private set; }
         public MarketCategoryInstrumentSnapshotPage? Page { get; set; }
+        public Action? AfterRead { get; set; }
 
         public Task<MarketCategoryInstrumentSnapshotPage?> ReadPageAsync(
             MarketCategoryInstrumentSnapshotPageRequest request,
@@ -109,7 +192,54 @@ public sealed class GetMarketCategoryInstrumentPageHandlerTests
         {
             ReadCount++;
             LastRequest = request;
-            return Task.FromResult(Page);
+            var page = Page;
+            var afterRead = AfterRead;
+            AfterRead = null;
+            afterRead?.Invoke();
+            return Task.FromResult(request.SnapshotVersion is null || page?.SnapshotVersion == request.SnapshotVersion
+                ? page : null);
         }
+    }
+
+    private sealed class RequestStore : IMarketCategoryInstrumentCollectionRequestStore
+    {
+        public required MarketCategoryInstrumentSavedStatus Saved { get; set; }
+        public Guid? LastEnvironmentId { get; private set; }
+
+        public Task<IReadOnlyList<MarketCategoryInstrumentSavedStatus>> ReadSavedAsync(
+            Guid environmentId, string? categoryCode, CancellationToken cancellationToken)
+        {
+            LastEnvironmentId = environmentId;
+            Assert.Equal("FX", categoryCode);
+            return Task.FromResult<IReadOnlyList<MarketCategoryInstrumentSavedStatus>>([Saved]);
+        }
+
+        public Task<MarketCategoryInstrumentCollectionCommandResult> RequestCollectionAsync(
+            Guid environmentId, BrokerEnvironmentKind environment, string categoryCode, long? failedRequestId,
+            string requestedBy, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<MarketCategoryInstrumentQueuedRequest?> EnqueuePreviewAsync(Guid environmentId,
+            BrokerEnvironmentKind environment, string categoryCode, string requestedBy, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public Task<MarketCategoryInstrumentQueuedRequest?> RetryAsync(Guid environmentId, BrokerEnvironmentKind environment,
+            string categoryCode, long failedRequestId, string requestedBy, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public Task<int> ReconcileAsync(Guid environmentId, BrokerEnvironmentKind environment, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public Task<MarketCategoryInstrumentRequestClaim?> ClaimAsync(Guid environmentId, BrokerEnvironmentKind environment,
+            Guid owner, TimeSpan leaseDuration, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<MarketCategoryInstrumentRequestClaim?> RenewAsync(MarketCategoryInstrumentRequestClaim claim,
+            TimeSpan leaseDuration, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<bool> RecordPageCountAsync(MarketCategoryInstrumentRequestClaim claim, int pageCount,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<bool> ReleaseAsync(MarketCategoryInstrumentRequestClaim claim, MarketCategoryInstrumentRequestState state,
+            DateTimeOffset eligibleAtUtc, string? safeReason, CancellationToken cancellationToken,
+            bool recordTransientFailure = false) => throw new NotSupportedException();
     }
 }

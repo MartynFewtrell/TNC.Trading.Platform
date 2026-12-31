@@ -1,5 +1,6 @@
 using Microsoft.Playwright;
 using Microsoft.Playwright.Xunit;
+using TNC.Trading.Platform.TestShared.Authentication;
 
 namespace TNC.Trading.Platform.Web.E2ETests.AccountPreferences;
 
@@ -300,7 +301,8 @@ public sealed class AccountPreferencesE2ETests : PageTest
 
     private async Task OpenAccountPreferencesAsync()
     {
-        await Page.GotoAsync(new Uri(fixture.WebBaseUri, "/authentication/sign-in?returnUrl=%2Faccount-preferences").ToString(), new() { WaitUntil = WaitUntilState.DOMContentLoaded });
+        await BrowserNavigationRetry.OnNetworkChangedAsync(() =>
+            Page.GotoAsync(new Uri(fixture.WebBaseUri, "/authentication/sign-in?returnUrl=%2Faccount-preferences").ToString(), new() { WaitUntil = WaitUntilState.DOMContentLoaded }));
         await Expect(Page.Locator("#username")).ToBeVisibleAsync(new() { Timeout = 60_000 });
         await Page.Locator("#username").FillAsync("local-operator");
         await Page.Locator("#password").FillAsync("LocalAuth!123");

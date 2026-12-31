@@ -52,8 +52,11 @@ saved SQL data. Category interest, instrument browsing, and collector-status
 reads do not call IG. A new category starts unchecked. Interest is shared by
 operators within the environment; an interest whose category disappears is
 shown as dormant and becomes eligible again only if that category returns.
-Adding or removing interest affects a later slot and never starts a provider
-request immediately.
+Selecting interest (a false-to-true change) also queues a durable `Interest`
+collection request in the same SQL transaction as the interest write, unless
+that category already has an active request; repeated saves and clearing
+interest do not queue. Clearing interest stops future scheduled selection but
+does not cancel an already queued one-off request. Neither write calls IG.
 
 The independent API worker checks the currently due slot after persistence
 bootstrap without blocking API readiness. It uses the applied environment's
@@ -80,12 +83,73 @@ limit.
 `InstrumentUpdatesPerDay` defaults to one and is bounded from one to four.
 Requests for higher frequency require an operator-approved, environment-
 specific non-trading allowance and measured capacity. The allowance is shared
-with category, session, and instrument requests; frequency is not an HTTP
+with category, session, and instrument requests from scheduled, manual
+category refresh, and queued collection; frequency is not an HTTP
 quota. An unset or zero allowance pauses provider collection. The status API
 and UI report used/approved request counts, due/next slot, outcomes and safe
 failure categories without provider response bodies or credentials.
 
-To retry a slot with a failed category during its trading window, apply pending database
+### Queued on-demand collection
+
+The same API-hosted collector runs a second, independent loop for the
+environment-scoped SQL request queue, so slow queued work does not postpone
+scheduled ticks and vice versa. Requests come from an Interest selection, an
+Operator or Administrator preview of a never-collected category, an explicit
+Operator or Administrator retry, or reconciliation. On each tick the processor queues `Reconciliation` work for
+selected current categories that have no saved snapshot and no request in the
+current catalogue membership; an existing failure is not cleared. It then
+claims at most one eligible request with a two-minute fenced lease, skipping a
+category whose scheduled attempt is live. It rechecks about every 3 seconds
+while work is actionable and about every 30 seconds for configuration or
+allowance pauses. Queued work runs only for a supported applied environment
+inside the active trading window; outside the window a claimed request is
+released as `WaitingForWindow` with the next opening as its eligible time.
+
+Request states are `Queued`, `Running`, `WaitingForWindow`,
+`WaitingForAllowance`, `Failed`, `Succeeded`, and `Removed`. The collector
+handles each cause separately:
+
+| Cause | Request outcome |
+| --- | --- |
+| Window closed before completion | `WaitingForWindow` until the next opening. If the attempt started at the window opening and still could not finish within that full window (with unchanged schedule and frequency), it fails terminally as `FullWindowExceeded`. |
+| Allowance unset (`AllowanceUnavailable`) or zero (`AllowanceZero`) | `WaitingForAllowance`, rechecked about every 30 seconds; the UI points to Configuration. |
+| Remaining pages exceed today's remaining allowance (`AllowanceExceeded`) | `WaitingForAllowance` until the next trading day's window opening. |
+| A fresh session plus every page exceeds full-day capacity (`AllowanceTooSmall`) | `Failed` without automatic retry. Explicit retry becomes eligible only when the configured allowance covers the stored page estimate. |
+| IG timeout, unavailable, or rate limited | Requeued after 2 seconds, then 5 seconds; at most two durable transient retries, after which the request fails. A backoff that would pass the window end waits for the next opening. |
+| Invalid, incomplete, unauthorized, or rejected provider data | `Failed` with a safe reason code. |
+| Lease lost, unsupported environment, or catalogue changed | Requeued for a later attempt without counting as a transient failure. |
+
+Before discovery, the gateway requires room for a fresh session and the first
+page (or the stored page estimate from a previous attempt). After validating
+the first page it records the discovered page count and compares a fresh
+session plus every page with full-day capacity, and the pages not yet fetched
+with the actual remaining allowance. Every call, including an authentication
+replay, is reserved against the shared trading-day allowance before it is
+sent; spent requests are not refunded and terminal work is not restarted
+automatically.
+
+A complete on-demand result is published in one SQL transaction with its run,
+observations, current snapshot, and request completion, and only while the
+claim's owner, fence, catalogue revision, and applied environment are still
+current. Scheduled and on-demand work for the same category are arbitrated
+before provider calls: a confirmed on-demand publication covers that
+category's scheduled attempt in the slot without another fetch, and a
+confirmed scheduled publication can satisfy overlapping waiting work.
+On-demand work can continue across a slot boundary within the same open
+trading window and is attributed to the slot current at publication.
+
+Runs record their provenance as `Scheduled` or `OnDemand`; on-demand runs
+reference the request that produced them. Request rows, including terminal
+`Failed` and `Succeeded` history, are retained. When a category leaves the
+catalogue, its active requests become `Removed`; if a selected category
+returns, reconciliation can queue it again.
+
+### Scheduled slot recovery and provider paging
+
+Queued requests use the explicit Operator **Retry** described in the
+[operator guide](operator-guide.md#market-categories-and-saved-instruments);
+the scheduled slot reset script below remains the recovery route for a failed
+scheduled slot. To retry a slot with a failed category during its trading window, apply pending database
 migrations, restart the API with the current build, then run the guarded
 [instrument slot reset script](../../infra/scripts/reset-instrument-collection-slot.sql)
 against `platformdb` after setting its trading day and zero-based slot. The
@@ -93,7 +157,8 @@ script requires the applied IG Demo environment, an expired lease, no
 successful collection in that slot, and remaining approved daily allowance.
 The cycle may have outcome `Completed` even when every category attempt
 failed (`CompletedWithCategoryFailures`); the script accepts that case but
-never replays a slot with a successful category.
+never replays a slot with a successful category or any collection run
+attributed to that slot, including an on-demand run.
 It resets failed attempt counters but preserves the actual number of provider
 requests already used. The collector rechecks the schedule approximately
 every 30 seconds; resetting outside the active window does not replay a
@@ -105,11 +170,16 @@ the same zero-based page sequence and accepts an explicitly reported empty
 category only when its single page, zero total results, and empty instrument
 list agree. The SQL collection-run constraint is updated by the
 `AllowEmptyMarketCategoryInstrumentCollections` migration; existing databases
-must apply it before an empty collection can publish. A collection is accepted
+must apply it before an empty collection can publish. The
+`20261229173240_AddMarketCategoryInstrumentCollectionRequests` and
+`20261229181014_AddMarketCategoryInstrumentTransientFailureCount` migrations add the request
+queue, run provenance, and durable transient-failure count; startup applies
+them before the collector runs. A collection is accepted
 only after every expected page and consistent total metadata have been
-validated; caps are 100 pages and 15,000
-instruments per category/run. Partial, empty-by-default, inconsistent,
-malformed, or over-cap results never replace the last-good SQL snapshot. The saved current projection is versioned
+validated. There is no fixed page or instrument cap per category/run; the
+shared daily request allowance is the effective limit. Partial,
+empty-by-default, inconsistent, or malformed results never replace the
+last-good SQL snapshot. The saved current projection is versioned
 for keyset paging, and each complete run plus its observations is retained
 online in SQL indefinitely. There is no automatic deletion or archive job for
 this analysis history; storage growth requires operational monitoring.

@@ -5,7 +5,8 @@ internal sealed record MarketCategoriesViewModel(
     DateTimeOffset? LastRefreshedAtUtc,
     long? InterestRevision = null,
     string? AppliedBrokerEnvironment = null,
-    IReadOnlyList<string>? DormantInterestedCategories = null)
+    IReadOnlyList<string>? DormantInterestedCategories = null,
+    Guid? AppliedEnvironmentId = null)
 {
     public bool HasSavedSnapshot => LastRefreshedAtUtc is not null;
     public IReadOnlyList<string> DormantInterests => DormantInterestedCategories ?? [];

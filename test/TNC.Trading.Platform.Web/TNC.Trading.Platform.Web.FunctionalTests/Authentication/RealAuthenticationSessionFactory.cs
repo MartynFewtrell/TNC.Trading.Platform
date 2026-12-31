@@ -1,5 +1,6 @@
 ﻿using System.Net;
 using Microsoft.Playwright;
+using TNC.Trading.Platform.TestShared.Authentication;
 
 namespace TNC.Trading.Platform.Web.FunctionalTests.Authentication;
 
@@ -25,10 +26,11 @@ internal static class RealAuthenticationSessionFactory
         });
 
         var page = await browserContext.NewPageAsync();
-        await page.GotoAsync(CreateSignInUri(webBaseUri, returnUrl, scope, prompt).ToString(), new PageGotoOptions
-        {
-            WaitUntil = WaitUntilState.DOMContentLoaded
-        });
+        await BrowserNavigationRetry.OnNetworkChangedAsync(() =>
+            page.GotoAsync(CreateSignInUri(webBaseUri, returnUrl, scope, prompt).ToString(), new PageGotoOptions
+            {
+                WaitUntil = WaitUntilState.DOMContentLoaded
+            }));
 
         try
         {

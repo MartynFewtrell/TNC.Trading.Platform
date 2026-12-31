@@ -182,6 +182,11 @@ internal sealed class MarketCategoryInstrumentSchedulePolicy(
         return TimeZoneInfo.ConvertTimeToUtc(localEnd, timeZone);
     }
 
+    public DateTimeOffset? GetWindowStartUtc(TradingScheduleConfiguration schedule, DateOnly tradingDay) =>
+        schedule.StartOfDay < schedule.EndOfDay
+        && TradingScheduleGate.TryResolveTimeZone(schedule.TimeZone, out var timeZone)
+        ? ResolveLocalInstant(tradingDay, schedule.StartOfDay, timeZone) : null;
+
     private static DateTimeOffset ResolveLocalInstant(DateOnly date, TimeOnly time, TimeZoneInfo timeZone)
     {
         var localDateTime = date.ToDateTime(time, DateTimeKind.Unspecified);

@@ -5,6 +5,8 @@
 @using TNC.Trading.Platform.Web.Authentication
 @inject MarketCategoryInstrumentsPagePresenter Presenter
 @inject PlatformNavigationAccessCoordinator NavigationAccessCoordinator
+@inject PlatformOperatorContextAccessor OperatorContextAccessor
+@inject PlatformShellContextProvider ShellContextProvider
 
 <PageTitle>Saved instruments — @CategoryCode</PageTitle>
 
@@ -14,7 +16,7 @@
 }
 else if (Presenter.IsLoading && Presenter.Page is null)
 {
-    <section class="panel" data-testid="market-category-instruments-loading"><p>Loading saved instruments...</p></section>
+    <section class="panel" data-testid="market-category-instruments-loading"><p role="status">Loading saved instruments...</p></section>
 }
 else
 {
@@ -23,16 +25,17 @@ else
             <h1>Saved instruments: @CategoryCode</h1>
             <a class="market-category-link" href="/market-categories">Back to market categories</a>
         </div>
-        @if (Presenter.Category is { } category)
+        @if (Presenter.Page is { } savedPage)
         {
-            <p data-testid="instrument-category-interest">Interest: @(category.Interested ? "Interested" : "Not interested")</p>
-            @if (category.NonTradeable)
+            var interested = savedPage.AppliedEnvironmentId.HasValue ? savedPage.Interested : Presenter.Category?.Interested == true;
+            <p data-testid="instrument-category-interest">Interest: @(interested ? "Interested" : "Not interested")</p>
+            @if (Presenter.Category?.NonTradeable == true)
             {
                 <p class="hint">The provider marks this category as non-tradeable. This is provider metadata, not a trading-permission decision.</p>
             }
         }
         <div class="instrument-collection-summary">
-            @if (Presenter.Category?.LastSuccessfulCollectionAtUtc is { } collectedAt)
+            @if ((Presenter.Page?.LastRetrievedAtUtc ?? Presenter.Category?.LastSuccessfulCollectionAtUtc) is { } collectedAt)
             {
                 <p>Last successful collection: <time datetime="@collectedAt.ToString("O")">@collectedAt.ToLocalTime().ToString("g")</time></p>
             }
@@ -49,11 +52,45 @@ else
     }
     @if (!string.IsNullOrWhiteSpace(Presenter.Error))
     {
-        <p class="error" role="alert" data-testid="market-category-instruments-error">@Presenter.Error</p>
+        <RadzenAlert AlertStyle="AlertStyle.Danger" AllowClose="false">
+            <span role="alert" data-testid="market-category-instruments-error">@Presenter.Error</span>
+        </RadzenAlert>
     }
     @if (!string.IsNullOrWhiteSpace(Presenter.MetadataError))
     {
         <p class="warning" role="status" data-testid="market-category-instruments-metadata-error">@Presenter.MetadataError</p>
+    }
+
+    @if (Presenter.Page?.Request is { } request)
+    {
+        <section class="panel" aria-label="Instrument collection request">
+            @if (request.IsCollecting && !Presenter.IsStale)
+            {
+                <RadzenProgressBarCircular Mode="ProgressBarMode.Indeterminate" AriaLabel="Instrument collection progress" />
+                <p role="status" data-testid="instrument-collection-request">@request.Description</p>
+            }
+            else if (request.IsWaiting || request.State == "Failed")
+            {
+                <RadzenAlert AlertStyle="@(request.State == "Failed" ? AlertStyle.Danger : AlertStyle.Warning)" AllowClose="false">
+                    <span role="status" data-testid="instrument-collection-request">@request.Description @request.FailureDetail</span>
+                    @if (request.NextEligibleAtUtc is { } eligibleAt)
+                    {
+                        <span> Next eligible: <time datetime="@eligibleAt.ToString("O")">@eligibleAt.ToLocalTime().ToString("g")</time>.</span>
+                    }
+                </RadzenAlert>
+            }
+            else if (!Presenter.IsStale)
+            {
+                <p role="status" data-testid="instrument-collection-request">@request.Description</p>
+            }
+            @if (canRequestCollection && Presenter.CanRetry)
+            {
+                var displayedEnvironment = Presenter.Page?.AppliedEnvironmentId;
+                var displayedFailedRequest = request.RetryRequestId;
+                var displayedCategory = CategoryCode;
+                <button class="platform-primary-action" type="button" @onclick="() => RetryAsync(displayedCategory, displayedEnvironment, displayedFailedRequest)">Retry</button>
+            }
+        </section>
     }
 
     @if (Presenter.Page is { State: "NeverCollected" })
@@ -130,7 +167,7 @@ else
     }
     @if (Presenter.IsStale)
     {
-        <button class="platform-primary-action" type="button" data-testid="market-category-instruments-reload" @onclick="ReloadAsync">Reload current snapshot</button>
+        <button class="platform-primary-action" type="button" data-testid="market-category-instruments-reload" @onclick="ReloadAsync" disabled="@Presenter.IsLoading">Reload current snapshot</button>
     }
 }
 
@@ -139,23 +176,104 @@ else
     public string CategoryCode { get; set; } = string.Empty;
 
     private bool hasRequiredScope;
-    private string? authorizedCategoryCode;
-    private readonly CancellationTokenSource requestLifetime = new();
+    private bool canRequestCollection;
+    private bool initialLoadComplete;
+    private bool previewConsidered;
+    private bool polling;
+    private bool disposed;
+    private string? loadedCategoryCode;
+    private CancellationTokenSource? categoryLifetime;
+
+    protected override void OnInitialized() => ShellContextProvider.EnvironmentChanged += OnEnvironmentChanged;
 
     protected override async Task OnParametersSetAsync()
     {
-        if (!string.Equals(authorizedCategoryCode, CategoryCode, StringComparison.Ordinal))
+        var categoryCode = CategoryCode;
+        if (disposed || loadedCategoryCode == categoryCode)
         {
-            hasRequiredScope = await NavigationAccessCoordinator.EnsureRequiredScopesAsync(
-                $"/market-categories/{Uri.EscapeDataString(CategoryCode)}/instruments",
-                PlatformAuthenticationDefaults.Scopes.Viewer);
-            authorizedCategoryCode = CategoryCode;
+            return;
         }
 
-        if (hasRequiredScope)
+        loadedCategoryCode = categoryCode;
+        CancelCategoryWork();
+        categoryLifetime = new();
+        var token = categoryLifetime.Token;
+        Presenter.Reset();
+        selectedEpic = null;
+        hasRequiredScope = false;
+        canRequestCollection = false;
+        initialLoadComplete = false;
+        previewConsidered = false;
+        var hasScope = await NavigationAccessCoordinator.EnsureRequiredScopesAsync(
+            $"/market-categories/{Uri.EscapeDataString(categoryCode)}/instruments",
+            PlatformAuthenticationDefaults.Scopes.Viewer);
+        if (token.IsCancellationRequested || !hasScope)
         {
-            await Presenter.LoadAsync(CategoryCode, requestLifetime.Token);
+            return;
+        }
+
+        hasRequiredScope = true;
+        var operatorContext = await OperatorContextAccessor.GetCurrentAsync();
+        if (token.IsCancellationRequested)
+        {
+            return;
+        }
+
+        canRequestCollection = operatorContext.IsOperator;
+        await Presenter.LoadAsync(categoryCode, token);
+        if (!token.IsCancellationRequested)
+        {
+            initialLoadComplete = true;
             ReconcileSelectedInstrument();
+        }
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!initialLoadComplete || categoryLifetime is not { IsCancellationRequested: false } lifetime)
+        {
+            return;
+        }
+
+        var token = lifetime.Token;
+        var categoryCode = CategoryCode;
+        if (!previewConsidered)
+        {
+            previewConsidered = true;
+            if (canRequestCollection && Presenter.CanPreview)
+            {
+                await Presenter.RequestCollectionAsync(categoryCode, failedRequestId: null, token);
+                RenderCurrent(token);
+            }
+        }
+
+        if (token.IsCancellationRequested || polling || !Presenter.CanPoll)
+        {
+            return;
+        }
+
+        polling = true;
+        try
+        {
+            while (Presenter.CanPoll && !token.IsCancellationRequested)
+            {
+                await Presenter.WaitForPollAsync(token);
+                if (!token.IsCancellationRequested && Presenter.CanPoll && !Presenter.IsLoading)
+                {
+                    await Presenter.RefreshAsync(categoryCode, token);
+                    RenderCurrent(token);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            if (!token.IsCancellationRequested)
+            {
+                polling = false;
+            }
         }
     }
 
@@ -190,25 +308,94 @@ else
 
     private async Task LoadPreviousAsync()
     {
-        await Presenter.LoadPreviousAsync(CategoryCode, requestLifetime.Token);
-        ReconcileSelectedInstrument();
+        if (categoryLifetime is { IsCancellationRequested: false } lifetime)
+        {
+            var token = lifetime.Token;
+            await Presenter.LoadPreviousAsync(CategoryCode, token);
+            ReconcileCurrent(token);
+        }
     }
 
     private async Task LoadNextAsync()
     {
-        await Presenter.LoadNextAsync(CategoryCode, requestLifetime.Token);
-        ReconcileSelectedInstrument();
+        if (categoryLifetime is { IsCancellationRequested: false } lifetime)
+        {
+            var token = lifetime.Token;
+            await Presenter.LoadNextAsync(CategoryCode, token);
+            ReconcileCurrent(token);
+        }
     }
 
     private async Task ReloadAsync()
     {
-        await Presenter.ReloadAsync(CategoryCode, requestLifetime.Token);
-        ReconcileSelectedInstrument();
+        if (disposed || Presenter.IsLoading)
+        {
+            return;
+        }
+        CancelCategoryWork();
+        categoryLifetime = new();
+        var token = categoryLifetime.Token;
+        initialLoadComplete = false;
+        previewConsidered = true;
+        await Presenter.LoadAsync(CategoryCode, token);
+        if (!token.IsCancellationRequested)
+        {
+            initialLoadComplete = true;
+            ReconcileSelectedInstrument();
+        }
+    }
+
+    private async Task RetryAsync(string categoryCode, Guid? environmentId, long? failedRequestId)
+    {
+        if (canRequestCollection && failedRequestId.HasValue && categoryCode == CategoryCode
+            && environmentId == Presenter.Page?.AppliedEnvironmentId
+            && categoryLifetime is { IsCancellationRequested: false } lifetime)
+        {
+            var token = lifetime.Token;
+            await Presenter.RequestCollectionAsync(categoryCode, failedRequestId, token);
+            ReconcileCurrent(token);
+        }
+    }
+
+    private void ReconcileCurrent(CancellationToken token)
+    {
+        if (!token.IsCancellationRequested)
+        {
+            ReconcileSelectedInstrument();
+        }
+    }
+
+    private void RenderCurrent(CancellationToken token)
+    {
+        if (!token.IsCancellationRequested)
+        {
+            ReconcileSelectedInstrument();
+            StateHasChanged();
+        }
+    }
+
+    private void OnEnvironmentChanged() => _ = InvokeAsync(() =>
+    {
+        if (!disposed)
+        {
+            CancelCategoryWork();
+            Presenter.InvalidateEnvironment();
+            StateHasChanged();
+        }
+    });
+
+    private void CancelCategoryWork()
+    {
+        categoryLifetime?.Cancel();
+        categoryLifetime?.Dispose();
+        categoryLifetime = null;
+        polling = false;
     }
 
     public void Dispose()
     {
-        requestLifetime.Cancel();
-        requestLifetime.Dispose();
+        disposed = true;
+        ShellContextProvider.EnvironmentChanged -= OnEnvironmentChanged;
+        CancelCategoryWork();
     }
 }

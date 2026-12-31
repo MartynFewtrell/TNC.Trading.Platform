@@ -1,6 +1,7 @@
 ﻿using System.Text.RegularExpressions;
 using Microsoft.Playwright;
 using Microsoft.Playwright.Xunit;
+using TNC.Trading.Platform.TestShared.Authentication;
 
 namespace TNC.Trading.Platform.Web.E2ETests.Authentication;
 
@@ -28,7 +29,8 @@ public sealed class PlatformDashboardAuthenticationE2ETests : PageTest
     [Fact]
     public async Task OperatorUi_ShouldRenderOperatorHome_WhenSeededViewerSignsInFromAspireDashboard()
     {
-        await Page.GotoAsync(new Uri(fixture.WebBaseUri, "/authentication/sign-in?returnUrl=%2Fstatus").ToString(), new() { WaitUntil = WaitUntilState.DOMContentLoaded });
+        await BrowserNavigationRetry.OnNetworkChangedAsync(() =>
+            Page.GotoAsync(new Uri(fixture.WebBaseUri, "/authentication/sign-in?returnUrl=%2Fstatus").ToString(), new() { WaitUntil = WaitUntilState.DOMContentLoaded }));
         await Expect(Page.Locator("#username")).ToBeVisibleAsync(new() { Timeout = 60_000 });
         await Page.Locator("#username").FillAsync("local-viewer");
         await Page.Locator("#password").FillAsync("LocalAuth!123");

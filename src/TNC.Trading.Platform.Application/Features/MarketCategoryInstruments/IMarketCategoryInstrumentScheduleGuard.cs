@@ -9,4 +9,9 @@ internal interface IMarketCategoryInstrumentScheduleGuard
         BrokerEnvironmentKind environment,
         MarketCategoryInstrumentRequestBudgetContext context,
         CancellationToken cancellationToken);
+
+    Task<int?> GetActiveSlotAsync(
+        BrokerEnvironmentKind environment,
+        MarketCategoryInstrumentRequestBudgetContext context,
+        CancellationToken cancellationToken) => Task.FromResult<int?>(null);
 }

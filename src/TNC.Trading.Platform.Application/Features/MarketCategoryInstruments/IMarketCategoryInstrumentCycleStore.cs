@@ -32,6 +32,16 @@ internal interface IMarketCategoryInstrumentCycleStore
         DateTimeOffset nowUtc,
         CancellationToken cancellationToken);
 
+    async Task<MarketCategoryInstrumentCategoryAdmission> AdmitCategoryAsync(
+        MarketCategoryInstrumentCycleLease lease, string categoryCode, long catalogueRevision,
+        DateTimeOffset nowUtc, CancellationToken cancellationToken) =>
+        new(await TryReserveCategoryAttemptAsync(lease, categoryCode, nowUtc, cancellationToken).ConfigureAwait(false)
+            ? MarketCategoryInstrumentCategoryAdmissionKind.Acquired
+            : MarketCategoryInstrumentCategoryAdmissionKind.Unavailable);
+
+    Task<bool> HasCompletedPrerequisiteAsync(MarketCategoryInstrumentCycleLease lease, CancellationToken cancellationToken) =>
+        Task.FromResult(false);
+
     Task<bool> CompleteCategoryPrerequisiteAsync(
         MarketCategoryInstrumentCycleLease lease,
         DateTimeOffset nowUtc,

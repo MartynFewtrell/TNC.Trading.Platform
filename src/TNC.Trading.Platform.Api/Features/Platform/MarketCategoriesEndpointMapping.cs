@@ -15,6 +15,7 @@ internal static class MarketCategoriesEndpointMapping
         var status = response.CollectionStatus?.Categories.ToDictionary(item => item.CategoryCode, StringComparer.Ordinal)
             ?? new Dictionary<string, MarketCategoryInstrumentCategoryStatus>(StringComparer.Ordinal);
         var interests = response.Interests.ToDictionary(item => item.CategoryCode, item => item.IsSelected, StringComparer.Ordinal);
+        var saved = response.SavedStatuses?.ToDictionary(item => item.CategoryCode, StringComparer.Ordinal);
         var categories = response.Snapshot?.Categories ?? [];
         var currentCodes = categories.Select(item => item.Code).ToHashSet(StringComparer.Ordinal);
         return new(
@@ -30,7 +31,8 @@ internal static class MarketCategoriesEndpointMapping
                         categoryStatus?.LastSuccessfulCollectionAtUtc,
                         categoryStatus?.Attempts ?? 0,
                         categoryStatus?.Outcome,
-                        categoryStatus?.SafeFailure);
+                        categoryStatus?.SafeFailure,
+                        saved?.GetValueOrDefault(category.Code)?.Request.ToResponse());
                 })
                 .ToList(),
             response.Snapshot?.LastRefreshedAtUtc,
@@ -40,7 +42,8 @@ internal static class MarketCategoriesEndpointMapping
                 .Where(item => item.IsSelected && !currentCodes.Contains(item.CategoryCode))
                 .Select(item => item.CategoryCode)
                 .OrderBy(item => item, StringComparer.Ordinal)
-                .ToArray());
+                .ToArray(),
+            response.AppliedEnvironmentId);
     }
 
     public static IResult ToHttpResult(this RefreshMarketCategoriesResponse response)
@@ -89,7 +92,8 @@ internal sealed record MarketCategoriesResponse(
     DateTimeOffset? LastRefreshedAtUtc,
     long? InterestRevision = null,
     string? AppliedBrokerEnvironment = null,
-    IReadOnlyList<string>? DormantInterestedCategories = null);
+    IReadOnlyList<string>? DormantInterestedCategories = null,
+    Guid? AppliedEnvironmentId = null);
 
 /// <summary>Provider category details and safe local collection state.</summary>
 internal sealed record MarketCategoryResponse(
@@ -99,4 +103,5 @@ internal sealed record MarketCategoryResponse(
     DateTimeOffset? LastSuccessfulCollectionAtUtc = null,
     int Attempts = 0,
     string? CollectionOutcome = null,
-    string? SafeFailure = null);
+    string? SafeFailure = null,
+    MarketCategorySavedRequestResponse? Request = null);

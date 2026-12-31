@@ -24,21 +24,36 @@ internal sealed class MarketCategoryInstrumentScheduleGuard(
                 && (context.ScheduleWindowEndUtc is null || clock.GetUtcNow().ToUniversalTime() < context.ScheduleWindowEndUtc);
         }
 
+        return await GetActiveSlotAsync(environment, context, cancellationToken).ConfigureAwait(false) is not null;
+    }
+
+    public async Task<int?> GetActiveSlotAsync(
+        BrokerEnvironmentKind environment,
+        MarketCategoryInstrumentRequestBudgetContext context,
+        CancellationToken cancellationToken)
+    {
+        if (context.ScheduleRevision <= 0 || context.ScheduleCancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+
         var applied = await appliedEnvironmentResolver.ResolveAppliedAsync(cancellationToken).ConfigureAwait(false);
         if (applied is null
             || !applied.IsExecutable
             || !applied.CanAccessMarketData
             || !string.Equals(applied.Provider, "IG", StringComparison.OrdinalIgnoreCase)
             || !Enum.TryParse<BrokerEnvironmentKind>(applied.Kind, true, out var appliedKind)
-            || appliedKind != environment)
+            || appliedKind != environment
+            || ((context.RequestClaim?.BrokerEnvironmentId ?? context.BrokerEnvironmentId) is { } expectedId
+                && applied.BrokerEnvironmentId != expectedId))
         {
-            return false;
+            return null;
         }
 
         if (context.AppliedEndpointProfile is { } expectedProfile
             && !string.Equals(applied.EndpointProfile, expectedProfile, StringComparison.Ordinal))
         {
-            return false;
+            return null;
         }
 
         PlatformConfigurationSnapshot configuration;
@@ -50,13 +65,15 @@ internal sealed class MarketCategoryInstrumentScheduleGuard(
         }
         catch (InvalidOperationException)
         {
-            return false;
+            return null;
         }
 
         if (MarketCategoryInstrumentSchedulePolicy.GetScheduleRevision(configuration.TradingSchedule) != context.ScheduleRevision
-            || frequency.ForTradingDay(context.TradingDay) != context.EffectiveUpdatesPerDay)
+            || frequency.ForTradingDay(context.TradingDay) != context.EffectiveUpdatesPerDay
+            || schedulePolicy.GetWindowEndUtc(configuration.TradingSchedule, context.TradingDay) != context.ScheduleWindowEndUtc
+            || clock.GetUtcNow().ToUniversalTime() >= context.ScheduleWindowEndUtc)
         {
-            return false;
+            return null;
         }
 
         var decision = schedulePolicy.Evaluate(new(
@@ -68,7 +85,8 @@ internal sealed class MarketCategoryInstrumentScheduleGuard(
             null));
         return decision.IsDue
             && decision.TradingDay == context.TradingDay
-            && decision.SlotIndex == context.ScheduledSlot
-            && decision.EffectiveUpdatesPerDay == context.EffectiveUpdatesPerDay;
+            && (context.RequestClaim is not null || decision.SlotIndex == context.ScheduledSlot)
+            && decision.EffectiveUpdatesPerDay == context.EffectiveUpdatesPerDay
+            ? decision.SlotIndex : null;
     }
 }

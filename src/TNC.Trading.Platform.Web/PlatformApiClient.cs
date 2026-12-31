@@ -271,11 +271,28 @@ internal sealed class PlatformApiClient(HttpClient httpClient, PlatformAccessTok
             ?? throw new InvalidOperationException("Market-category instrument page response was empty.");
     }
 
-    /// <summary>Updates shared category interest using the operator scope and current set revision.</summary>
+    /// <summary>Queues a preview or explicit retry in the displayed environment without fetching instruments.</summary>
+    public async Task<MarketCategoryCollectionCommandViewModel> RequestMarketCategoryCollectionAsync(
+        string categoryCode, Guid expectedEnvironmentId, long? failedRequestId, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(categoryCode);
+        var url = $"/api/platform/market-categories/{Uri.EscapeDataString(categoryCode)}/instruments/collection";
+        using var request = await CreateAuthorizedRequestAsync(HttpMethod.Post, url, [PlatformAuthenticationDefaults.Scopes.Operator], cancellationToken);
+        request.Content = failedRequestId is { } id
+            ? JsonContent.Create(new { Intent = "Retry", ExpectedEnvironmentId = expectedEnvironmentId, FailedRequestId = id }, options: JsonOptions)
+            : JsonContent.Create(new { Intent = "Preview", ExpectedEnvironmentId = expectedEnvironmentId }, options: JsonOptions);
+        using var response = await httpClient.SendAsync(request, cancellationToken);
+        await EnsureSuccessStatusCodeAsync(response, cancellationToken);
+        return await response.Content.ReadFromJsonAsync<MarketCategoryCollectionCommandViewModel>(JsonOptions, cancellationToken)
+            ?? throw new InvalidOperationException("Collection request response was empty.");
+    }
+
+    /// <summary>Updates shared category interest using the displayed environment and set revision.</summary>
     public async Task<long> UpdateMarketCategoryInterestAsync(
         string categoryCode,
         bool interested,
         long expectedRevision,
+        Guid expectedEnvironmentId,
         CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(categoryCode);
@@ -287,7 +304,7 @@ internal sealed class PlatformApiClient(HttpClient httpClient, PlatformAccessTok
         var url = $"/api/platform/market-categories/{Uri.EscapeDataString(categoryCode)}/interest";
         using var request = await CreateAuthorizedRequestAsync(HttpMethod.Put, url, [PlatformAuthenticationDefaults.Scopes.Operator], cancellationToken);
         request.Content = JsonContent.Create(
-            new { Interested = interested, ExpectedRevision = expectedRevision },
+            new { Interested = interested, ExpectedRevision = expectedRevision, ExpectedEnvironmentId = expectedEnvironmentId },
             options: JsonOptions);
         using var response = await httpClient.SendAsync(request, cancellationToken);
         await EnsureSuccessStatusCodeAsync(response, cancellationToken);

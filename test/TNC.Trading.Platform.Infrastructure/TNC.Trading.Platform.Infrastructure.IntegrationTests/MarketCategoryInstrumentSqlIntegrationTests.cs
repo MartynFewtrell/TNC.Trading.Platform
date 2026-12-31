@@ -13,7 +13,7 @@ namespace TNC.Trading.Platform.Infrastructure.IntegrationTests;
 [Collection("SQL Server")]
 public sealed class MarketCategoryInstrumentSqlIntegrationTests(SqlServerDatabaseFixture fixture)
 {
-    /// <summary>Trace: Market Category Instruments Work Item 2. Verifies the single additive migration creates the instrument persistence schema and initializes existing environments to the explicit one-update default without inventing quota allowance.</summary>
+    /// <summary>WI1: clean migrations create the instrument and request schema with filtered uniqueness, a one-update default, and no invented allowance.</summary>
     [Fact]
     public async Task MigrateAsync_ShouldCreateInstrumentSchemaAndDefaults_WhenDatabaseIsEmpty()
     {
@@ -22,9 +22,9 @@ public sealed class MarketCategoryInstrumentSqlIntegrationTests(SqlServerDatabas
         await context.Database.MigrateAsync();
 
         var tables = await context.Database.SqlQueryRaw<string>(
-                "SELECT TABLE_NAME AS [Value] FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME IN ('MarketCategoryInterestStates', 'MarketCategoryInterests', 'InstrumentCollectionSettings', 'InstrumentCollectionCycleStates', 'InstrumentCollectionCategoryAttempts', 'MarketCategoryInstrumentCatalogStates', 'MarketCategoryInstruments', 'MarketCategoryInstrumentCollectionRuns', 'MarketCategoryInstrumentObservations')")
+                "SELECT TABLE_NAME AS [Value] FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME IN ('MarketCategoryInterestStates', 'MarketCategoryInterests', 'InstrumentCollectionSettings', 'InstrumentCollectionCycleStates', 'InstrumentCollectionCategoryAttempts', 'MarketCategoryInstrumentCatalogStates', 'MarketCategoryInstruments', 'MarketCategoryInstrumentCollectionRuns', 'MarketCategoryInstrumentObservations', 'MarketCategoryInstrumentCollectionRequests')")
             .ToListAsync();
-        Assert.Equal(9, tables.Count);
+        Assert.Equal(10, tables.Count);
         Assert.Equal(await context.BrokerEnvironments.CountAsync(), await context.InstrumentCollectionSettings.CountAsync());
         Assert.All(await context.InstrumentCollectionSettings.ToListAsync(), item =>
         {
@@ -35,7 +35,11 @@ public sealed class MarketCategoryInstrumentSqlIntegrationTests(SqlServerDatabas
         var successIndexCount = await context.Database.SqlQueryRaw<int>(
             "SELECT COUNT(*) AS [Value] FROM sys.indexes WHERE object_id = OBJECT_ID(N'MarketCategoryInstrumentCollectionRuns') AND is_unique = 1 AND filter_definition LIKE N'%IsComplete%'")
             .SingleAsync();
-        Assert.Equal(1, successIndexCount);
+        Assert.Equal(2, successIndexCount);
+        var activeIndexCount = await context.Database.SqlQueryRaw<int>(
+            "SELECT COUNT(*) AS [Value] FROM sys.indexes WHERE object_id = OBJECT_ID(N'MarketCategoryInstrumentCollectionRequests') AND is_unique = 1 AND filter_definition LIKE N'%Running%'")
+            .SingleAsync();
+        Assert.Equal(1, activeIndexCount);
     }
 
     /// <summary>Trace: Market Category Instruments Work Item 2. Verifies settings corruption or missing initialization is fail-closed instead of silently creating frequency and request-budget policy.</summary>
@@ -207,10 +211,96 @@ public sealed class MarketCategoryInstrumentSqlIntegrationTests(SqlServerDatabas
     }
 
     /// <summary>
+    /// Trace: Work Item 2. Publishes 101 pages and 15,001 instruments in the scheduled transaction.
+    /// A new context must see the complete run, all current rows and every retained observation.
+    /// </summary>
+    [Fact]
+    public async Task SaveCompleteAsync_ShouldPublishAllRows_WhenProviderTotalsExceedFormerCaps()
+    {
+        const int pageCount = 101;
+        const int resultCount = 15_001;
+        var token = fixture.CancellationToken;
+        await fixture.ResetDatabaseAsync();
+        await using var context = fixture.CreateDbContext();
+        await context.Database.MigrateAsync(token);
+        var environmentId = await SqlServerDatabaseFixture.GetIgDemoBrokerEnvironmentIdAsync(context, token);
+        var resolver = new FakeResolver(environmentId);
+        await new EfMarketCategorySnapshotStore(context, resolver).ReplaceAsync(CategorySnapshot("CAT"), token);
+        var day = DateOnly.FromDateTime(DateTime.UtcNow);
+        var lease = await PrepareCycleAsync(context, resolver, BrokerEnvironmentKind.Demo, day, 0);
+        var metadata = new MarketCategoryInstrumentCollectionMetadata(150, Enumerable.Range(0, pageCount).ToArray(), pageCount, resultCount);
+        var instruments = Enumerable.Range(0, resultCount).Select(index => Instrument($"EPIC-{index:D5}")).ToArray();
+        var runId = Guid.NewGuid();
+
+        var saved = await new EfMarketCategoryInstrumentSnapshotStore(context, resolver).SaveCompleteAsync(
+            Collection("CAT", instruments) with { Metadata = metadata },
+            Provenance("CAT", day, 0, runId, resultCount, lease.Owner, lease.Fence) with { CollectionMetadata = metadata },
+            token);
+
+        Assert.Equal(resultCount, saved.Instruments.Count);
+        await using var verification = fixture.CreateDbContext();
+        var run = await verification.MarketCategoryInstrumentCollectionRuns.SingleAsync(token);
+        Assert.Equal(runId, run.CollectionId);
+        Assert.True(run.IsComplete);
+        Assert.Equal(pageCount, run.PageCount);
+        Assert.Equal(pageCount, run.ProviderTotalPages);
+        Assert.Equal(resultCount, run.ProviderTotalResults);
+        Assert.Equal(resultCount, await verification.MarketCategoryInstruments.CountAsync(token));
+        Assert.Equal(resultCount, await verification.MarketCategoryInstrumentObservations.CountAsync(token));
+    }
+
+    /// <summary>
+    /// Trace: Work Item 2. Checks the SQL fit decision without spending; a charge from the
+    /// manual catalogue path must reduce what a different slot sees for the same trading day.
+    /// </summary>
+    [Fact]
+    public async Task CheckFitAsync_ShouldReadSharedDayUsageWithoutCharging_WhenManualSlotSpends()
+    {
+        var token = fixture.CancellationToken;
+        await fixture.ResetDatabaseAsync();
+        await using var context = fixture.CreateDbContext();
+        await context.Database.MigrateAsync(token);
+        var environmentId = await SqlServerDatabaseFixture.GetIgDemoBrokerEnvironmentIdAsync(context, token);
+        var resolver = new FakeResolver(environmentId);
+        var cycleStore = new EfMarketCategoryInstrumentCycleStore(context, resolver);
+        var budget = new EfMarketCategoryInstrumentRequestBudget(cycleStore, TimeProvider.System);
+        var now = DateTimeOffset.UtcNow;
+        var day = DateOnly.FromDateTime(now.UtcDateTime);
+        var check = new MarketCategoryInstrumentRequestBudgetContext(day, 1, Guid.NewGuid(), 1);
+        const BrokerEnvironmentKind environment = BrokerEnvironmentKind.Demo;
+
+        Assert.Equal(MarketCategoryInstrumentFailureCategory.ScheduleClosed,
+            await budget.CheckFitAsync(environment, check with { ScheduleWindowEndUtc = now }, 2, 2, token));
+        Assert.Equal(MarketCategoryInstrumentFailureCategory.AllowanceUnavailable,
+            await budget.CheckFitAsync(environment, check, 2, 2, token));
+        var settings = await context.InstrumentCollectionSettings.SingleAsync(item => item.BrokerEnvironmentId == environmentId, token);
+        settings.ApprovedNonTradingDailyRequestAllowance = 0;
+        await context.SaveChangesAsync(token);
+        Assert.Equal(MarketCategoryInstrumentFailureCategory.AllowanceZero,
+            await budget.CheckFitAsync(environment, check, 2, 2, token));
+        settings.ApprovedNonTradingDailyRequestAllowance = 1;
+        await context.SaveChangesAsync(token);
+        Assert.Equal(MarketCategoryInstrumentFailureCategory.AllowanceTooSmall,
+            await budget.CheckFitAsync(environment, check, 2, 2, token));
+
+        settings.ApprovedNonTradingDailyRequestAllowance = 4;
+        await context.SaveChangesAsync(token);
+        Assert.Null(await budget.CheckFitAsync(environment, check, 4, 4, token));
+        Assert.Empty(await context.InstrumentCollectionCycleStates.ToListAsync(token));
+        Assert.True(await cycleStore.TryConsumeManualRequestBudgetAsync(environment, day, 0, 1, now, now.AddMinutes(5), 3, token));
+        Assert.Equal(MarketCategoryInstrumentFailureCategory.AllowanceExceeded,
+            await budget.CheckFitAsync(environment, check, 4, 2, token));
+        Assert.Null(await budget.CheckFitAsync(environment, check, 4, 1, token));
+        Assert.Null(await budget.CheckFitAsync(environment, check with { TradingDay = day.AddDays(1) }, 4, 4, token));
+        Assert.Equal(3, (await context.InstrumentCollectionCycleStates.SingleAsync(token)).UsedRequestBudget);
+    }
+
+    /// <summary>
     /// Trace: Market Category Instruments Work Items 2 and 3.
     /// Verifies: an explicit provider response with page 0, one page, and zero results publishes a complete empty snapshot.
     /// Expected: a fresh reader sees a versioned empty page and the retained run has zero observations.
     /// Why: a genuinely empty category must be distinguishable from one that was never collected.
+    /// WI1: neither preview nor reconciliation may enqueue a category with this saved result.
     /// </summary>
     [Fact]
     public async Task SaveCompleteAsync_ShouldPublishEmptySnapshot_WhenProviderReportsCompleteEmptyPage()
@@ -241,6 +331,15 @@ public sealed class MarketCategoryInstrumentSqlIntegrationTests(SqlServerDatabas
         Assert.Equal(0, run.ProviderTotalResults);
         Assert.Equal(1, run.PageCount);
         Assert.Empty(await verificationContext.MarketCategoryInstrumentObservations.ToListAsync());
+        var requests = new EfMarketCategoryInstrumentCollectionRequestStore(verificationContext, resolver);
+        Assert.Null(await requests.EnqueuePreviewAsync(environmentId, BrokerEnvironmentKind.Demo, "CAT", "operator", fixture.CancellationToken));
+        verificationContext.MarketCategoryInterests.Add(new MarketCategoryInterestEntity
+        {
+            BrokerEnvironmentId = environmentId, CategoryCode = "CAT", SelectedAtUtc = DateTimeOffset.UtcNow
+        });
+        await verificationContext.SaveChangesAsync(fixture.CancellationToken);
+        Assert.Equal(0, await requests.ReconcileAsync(environmentId, BrokerEnvironmentKind.Demo, fixture.CancellationToken));
+        Assert.Empty(await verificationContext.MarketCategoryInstrumentCollectionRequests.ToListAsync());
     }
 
     /// <summary>Trace: Market Category Instruments Work Item 2. Verifies page reads reject a replacement that commits between the version lookup and instrument query.</summary>

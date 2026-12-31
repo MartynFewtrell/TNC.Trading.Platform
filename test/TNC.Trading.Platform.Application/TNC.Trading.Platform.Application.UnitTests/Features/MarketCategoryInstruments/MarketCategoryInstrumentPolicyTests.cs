@@ -530,7 +530,8 @@ public sealed class MarketCategoryInstrumentPolicyTests
         Assert.False(policy.CanRetry(transientFailure, 0, true, false, true, true));
         Assert.False(policy.CanRetry(transientFailure, 0, true, true, false, true));
         Assert.False(policy.CanRetry(transientFailure, 0, true, true, true, false));
-        Assert.False(policy.CanRetry(rateLimitedFailure, 0, true, true, true, true));
+        Assert.True(policy.CanRetry(rateLimitedFailure, 0, true, true, true, true));
+        Assert.False(policy.CanRetry(rateLimitedFailure, 2, true, true, true, true));
     }
 
     private static MarketCategoryInstrumentSchedulePolicy CreatePolicy(DateTimeOffset utcNow) =>

@@ -8,4 +8,5 @@ internal sealed record MarketCategoryInstrumentSnapshotPageRequest(
     string CategoryCode,
     long? SnapshotVersion,
     string? AfterEpic,
-    int PageSize);
+    int PageSize,
+    Guid? AppliedEnvironmentId = null);

@@ -36,12 +36,20 @@ internal sealed class SqlPlatformConfigurationStore(
         return await MapAsync(entity, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<TradingScheduleConfiguration> ReadTradingScheduleAsync(CancellationToken cancellationToken)
+    {
+        var entity = await dbContext.PlatformConfigurations.AsNoTracking().SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        return entity is null ? PlatformConfigurationBootstrapParser.Parse(configuration).TradingSchedule : ToTradingSchedule(entity);
+    }
+
     public async Task<PlatformConfigurationSnapshot> GetRuntimeAsync(
         PlatformEnvironmentKind? platformEnvironment,
         BrokerEnvironmentKind? brokerEnvironment,
         CancellationToken cancellationToken)
     {
-        var entity = await EnsureConfigurationAsync(cancellationToken).ConfigureAwait(false);
+        // A long-running collector must observe schedule edits made by another scope.
+        var entity = await dbContext.PlatformConfigurations.AsNoTracking().SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false)
+            ?? await EnsureConfigurationAsync(cancellationToken).ConfigureAwait(false);
 
         if (!entity.RestartRequired || platformEnvironment is null || brokerEnvironment is null)
         {
@@ -193,6 +201,15 @@ internal sealed class SqlPlatformConfigurationStore(
         return MapAsync(entity, platformEnvironmentContext.Environment, brokerEnvironment, cancellationToken);
     }
 
+    private static TradingScheduleConfiguration ToTradingSchedule(PlatformConfigurationEntity entity) => new(
+        entity.TradingHoursStart,
+        entity.TradingHoursEnd,
+        entity.TradingDaysCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(value => Enum.Parse<DayOfWeek>(value, ignoreCase: true)).ToArray(),
+        Enum.Parse<WeekendBehavior>(entity.WeekendBehavior, ignoreCase: true),
+        JsonSerializer.Deserialize<DateOnly[]>(entity.BankHolidayExclusionsJson) ?? [],
+        entity.TimeZone);
+
     private async Task<BrokerEnvironmentEntity?> GetAppliedBrokerEnvironmentAsync(CancellationToken cancellationToken)
     {
         var selection = await dbContext.BrokerEnvironmentSelections
@@ -216,12 +233,6 @@ internal sealed class SqlPlatformConfigurationStore(
         BrokerEnvironmentKind brokerEnvironment,
         CancellationToken cancellationToken)
     {
-        var tradingDays = entity.TradingDaysCsv
-            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(value => Enum.Parse<DayOfWeek>(value, ignoreCase: true))
-            .ToArray();
-
-        var bankHolidays = JsonSerializer.Deserialize<DateOnly[]>(entity.BankHolidayExclusionsJson) ?? [];
         var appliedBrokerEnvironment = await GetAppliedBrokerEnvironmentAsync(cancellationToken).ConfigureAwait(false);
         var credentials = appliedBrokerEnvironment is null
             ? new CredentialPresence(false, false, false)
@@ -232,13 +243,7 @@ internal sealed class SqlPlatformConfigurationStore(
         return new PlatformConfigurationSnapshot(
             platformEnvironment,
             brokerEnvironment,
-            new TradingScheduleConfiguration(
-                entity.TradingHoursStart,
-                entity.TradingHoursEnd,
-                tradingDays,
-                Enum.Parse<WeekendBehavior>(entity.WeekendBehavior, ignoreCase: true),
-                bankHolidays,
-                entity.TimeZone),
+            ToTradingSchedule(entity),
             new RetryPolicyConfiguration(
                 entity.RetryInitialDelaySeconds,
                 entity.RetryMaxAutomaticRetries,

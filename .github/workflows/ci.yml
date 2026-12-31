@@ -70,7 +70,7 @@ jobs:
   aspire-integration:
     name: Aspire and service integration tests
     needs: fast-tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -78,6 +78,19 @@ jobs:
           dotnet-version: 10.0.302
       - name: Restore
         run: dotnet restore TNC.Trading.Platform.slnx
+      - name: Install EF migration tooling
+        run: dotnet tool install --global dotnet-ef --version 10.0.15
+      - name: Trust HTTPS development certificate
+        shell: bash
+        run: |
+          export SSL_CERT_DIR="$HOME/.aspnet/dev-certs/trust:${SSL_CERT_DIR:-/usr/lib/ssl/certs}"
+          echo "SSL_CERT_DIR=$SSL_CERT_DIR" >> "$GITHUB_ENV"
+          dotnet dev-certs https --trust
+          dotnet dev-certs https --check --trust
+      - name: Build functional test project
+        run: dotnet build test/TNC.Trading.Platform.Web/TNC.Trading.Platform.Web.FunctionalTests/TNC.Trading.Platform.Web.FunctionalTests.csproj --configuration Release --no-restore
+      - name: Install Playwright Chromium
+        run: pwsh test/TNC.Trading.Platform.Web/TNC.Trading.Platform.Web.FunctionalTests/bin/Release/net10.0/playwright.ps1 install --with-deps chromium
       - name: Run Docker-backed integration tests
         shell: bash
         run: |
@@ -111,7 +124,7 @@ jobs:
   browser-keycloak:
     name: Browser and real-Keycloak tests
     needs: aspire-integration
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -119,6 +132,13 @@ jobs:
           dotnet-version: 10.0.302
       - name: Restore
         run: dotnet restore TNC.Trading.Platform.slnx
+      - name: Trust HTTPS development certificate
+        shell: bash
+        run: |
+          export SSL_CERT_DIR="$HOME/.aspnet/dev-certs/trust:${SSL_CERT_DIR:-/usr/lib/ssl/certs}"
+          echo "SSL_CERT_DIR=$SSL_CERT_DIR" >> "$GITHUB_ENV"
+          dotnet dev-certs https --trust
+          dotnet dev-certs https --check --trust
       - name: Build browser test project
         run: dotnet build test/TNC.Trading.Platform.Web/TNC.Trading.Platform.Web.E2ETests/TNC.Trading.Platform.Web.E2ETests.csproj --configuration Release --no-restore
       - name: Install Playwright Chromium
@@ -149,7 +169,7 @@ jobs:
   solution-summary:
     name: Solution test summary
     needs: browser-keycloak
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -157,8 +177,32 @@ jobs:
           dotnet-version: 10.0.302
       - name: Restore
         run: dotnet restore TNC.Trading.Platform.slnx
+      - name: Install EF migration tooling
+        run: dotnet tool install --global dotnet-ef --version 10.0.15
+      - name: Trust HTTPS development certificate
+        shell: bash
+        run: |
+          export SSL_CERT_DIR="$HOME/.aspnet/dev-certs/trust:${SSL_CERT_DIR:-/usr/lib/ssl/certs}"
+          echo "SSL_CERT_DIR=$SSL_CERT_DIR" >> "$GITHUB_ENV"
+          dotnet dev-certs https --trust
+          dotnet dev-certs https --check --trust
+      - name: Build solution for browser installation
+        run: dotnet build TNC.Trading.Platform.slnx --configuration Release --no-restore
+      - name: Install Playwright Chromium for functional and browser tests
+        run: |
+          pwsh test/TNC.Trading.Platform.Web/TNC.Trading.Platform.Web.FunctionalTests/bin/Release/net10.0/playwright.ps1 install --with-deps chromium
+          pwsh test/TNC.Trading.Platform.Web/TNC.Trading.Platform.Web.E2ETests/bin/Release/net10.0/playwright.ps1 install --with-deps chromium
       - name: Run ordinary solution test command
-        run: dotnet test TNC.Trading.Platform.slnx --configuration Release --no-restore --results-directory artifacts/test-results/solution-summary --logger 'trx;LogFileName=solution-summary.trx'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/test-results/solution-summary
+          ip -ts monitor link address route > artifacts/test-results/solution-summary/network-events.log 2>&1 &
+          network_monitor=$!
+          docker events --filter type=network --filter type=container --format '{{.TimeNano}} {{.Type}} {{.Action}} {{.Actor.ID}}' > artifacts/test-results/solution-summary/docker-events.log 2>&1 &
+          docker_monitor=$!
+          trap 'kill "$network_monitor" "$docker_monitor" 2>/dev/null || true; wait "$network_monitor" "$docker_monitor" 2>/dev/null || true' EXIT
+          dotnet test TNC.Trading.Platform.slnx -m:1 --configuration Release --no-restore --results-directory artifacts/test-results/solution-summary --logger trx
       - name: Upload summary TRX
         if: always()
         uses: actions/upload-artifact@v4

@@ -12,7 +12,39 @@ internal sealed class MarketCategoryInstrumentCollector(
 {
     private static readonly TimeSpan ConfigurationRecheckInterval = TimeSpan.FromSeconds(30);
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+        Task.WhenAll(RunScheduledAsync(stoppingToken), RunQueuedAsync(stoppingToken));
+
+    // Independent scoped ticks keep a slow queue attempt from postponing scheduled work and
+    // vice versa. The durable per-category admission arbitrates overlap, including across hosts.
+    private async Task RunQueuedAsync(CancellationToken stoppingToken)
+    {
+        await Task.Yield();
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            var nextWake = timeProvider.GetUtcNow().Add(ConfigurationRecheckInterval);
+            try
+            {
+                await using var scope = serviceScopeFactory.CreateAsyncScope();
+                var processor = scope.ServiceProvider.GetRequiredService<IMarketCategoryInstrumentRequestProcessor>();
+                nextWake = await processor.ProcessNextAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception exception)
+            {
+                logger.LogError(exception, "Queued market-category instrument collection tick failed.");
+            }
+            if (!await WaitForNextTickAsync(nextWake, stoppingToken).ConfigureAwait(false))
+            {
+                return;
+            }
+        }
+    }
+
+    private async Task RunScheduledAsync(CancellationToken stoppingToken)
     {
         await Task.Yield();
         while (!stoppingToken.IsCancellationRequested)
@@ -48,20 +80,27 @@ internal sealed class MarketCategoryInstrumentCollector(
                 timeProvider.GetElapsedTime(startedAt).TotalMilliseconds,
                 result.NextWakeUpUtc);
 
-            var requestedDelay = result.NextWakeUpUtc - timeProvider.GetUtcNow();
-            var delay = requestedDelay <= TimeSpan.Zero
-                ? TimeSpan.FromMilliseconds(1)
-                : requestedDelay < ConfigurationRecheckInterval
-                    ? requestedDelay
-                    : ConfigurationRecheckInterval;
-            try
-            {
-                await Task.Delay(delay, timeProvider, stoppingToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            if (!await WaitForNextTickAsync(result.NextWakeUpUtc, stoppingToken).ConfigureAwait(false))
             {
                 return;
             }
+        }
+    }
+
+    private async Task<bool> WaitForNextTickAsync(DateTimeOffset nextWake, CancellationToken stoppingToken)
+    {
+        var requestedDelay = nextWake - timeProvider.GetUtcNow();
+        var delay = requestedDelay <= TimeSpan.Zero
+            ? TimeSpan.FromMilliseconds(1)
+            : requestedDelay < ConfigurationRecheckInterval ? requestedDelay : ConfigurationRecheckInterval;
+        try
+        {
+            await Task.Delay(delay, timeProvider, stoppingToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            return false;
         }
     }
 }

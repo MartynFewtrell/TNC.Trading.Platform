@@ -9,4 +9,8 @@ internal interface IMarketCategoryInstrumentStatusReader
         BrokerEnvironmentKind appliedBrokerEnvironment,
         DateOnly tradingDay,
         CancellationToken cancellationToken);
+
+    Task<MarketCategoryInstrumentCollectionStatus> ReadAsync(
+        Guid environmentId, BrokerEnvironmentKind appliedBrokerEnvironment, DateOnly tradingDay, CancellationToken cancellationToken) =>
+        ReadAsync(appliedBrokerEnvironment, tradingDay, cancellationToken);
 }

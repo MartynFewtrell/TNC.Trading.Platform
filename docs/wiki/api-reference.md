@@ -31,7 +31,8 @@ The Blazor UI talks to the API over service discovery using the internal `https+
 | `PUT` | `/api/platform/configuration` | Update schedule, retry, notification, and instrument-collection settings; platform identity is not mutable here. |
 | `GET` | `/api/platform/market-categories` | Read the saved applied-environment category catalogue, shared interest, and latest collection status (Viewer). |
 | `POST` | `/api/platform/market-categories/refresh` | Refresh the saved category catalogue inside the active schedule and allowance (Operator). |
-| `GET` | `/api/platform/market-categories/{categoryCode}/instruments?pageSize=50&cursor={opaque}` | Read one page from the versioned saved instrument snapshot (Viewer). |
+| `GET` | `/api/platform/market-categories/{categoryCode}/instruments?pageSize=50&cursor={opaque}` | Read one page from the versioned saved instrument snapshot and saved request status (Viewer). |
+| `POST` | `/api/platform/market-categories/{categoryCode}/instruments/collection` | Queue a one-off preview or explicitly retry a failed collection; never calls IG (Operator). |
 | `PUT` | `/api/platform/market-categories/{categoryCode}/interest` | Update shared category interest using the expected interest revision (Operator). |
 | `GET` | `/api/platform/instrument-collection/status` | Read persisted collector schedule, budget, and safe outcomes (Viewer). |
 | `POST` | `/api/platform/auth/manual-retry` | Trigger a manual retry cycle when allowed for operator-capable users. |
@@ -87,7 +88,22 @@ All routes in this section operate on saved SQL data except for the
 schedule-gated Operator category refresh. Category reads include
 `interestRevision`, the applied environment, current categories with shared
 interest and latest collection status, and dormant interested category codes.
-New categories are not selected by default. `GET` performs no IG request.
+New categories are not selected by default. `GET` performs no IG request and
+writes nothing.
+
+Category list items, instrument page responses, and collection command
+responses add these optional fields; existing fields are unchanged:
+
+- `appliedEnvironmentId`: the applied broker environment catalog ID used for
+  stale-context checks on later writes.
+- `request`: the latest saved collection request for the category, or `null`.
+  It contains `state` (`Queued`, `Running`, `WaitingForWindow`,
+  `WaitingForAllowance`, `Failed`, or `Succeeded`), a safe `safeReason` code,
+  `nextEligibleAtUtc` for waiting or delayed work, `retryEligible`, and
+  `retryRequestId` when an explicit retry is allowed. A newer complete
+  snapshot supersedes an older failure.
+
+Instrument page responses also include `interested`.
 
 The instruments route requires Viewer authorization. `pageSize` defaults to
 `50` and accepts `1` through `100`; invalid codes, size, or cursors return
@@ -105,15 +121,49 @@ Operators update a category with:
 ```json
 {
   "interested": true,
-  "expectedRevision": 4
+  "expectedRevision": 4,
+  "expectedEnvironmentId": "3f2b8c1e-5d4a-4c7b-9e21-6a0f1d2c3b4e"
 }
 ```
 
 The update is shared within the applied broker environment and uses
 optimistic concurrency. The response contains the new revision; a stale
 revision returns `409 Conflict`, and a category that is not currently listed
-returns `404 Not Found`. This write changes intent only and does not start
-collection.
+returns `404 Not Found`. `expectedEnvironmentId` is optional; the Web client
+sends the displayed `appliedEnvironmentId`, and a mismatch returns
+`409 Conflict` before any interest or request write. An empty GUID is a
+validation failure. Callers that omit it are still accepted and apply to the
+environment applied when the API receives the request. Selecting interest
+(false to true) also queues a one-off collection request in the same
+transaction; the write itself does not call IG.
+
+Operators and Administrators queue a preview or retry with
+`POST /api/platform/market-categories/{categoryCode}/instruments/collection`:
+
+```json
+{
+  "intent": "Retry",
+  "expectedEnvironmentId": "3f2b8c1e-5d4a-4c7b-9e21-6a0f1d2c3b4e",
+  "failedRequestId": 42
+}
+```
+
+`intent` is `Preview` (no `failedRequestId`) or `Retry` (a positive
+`failedRequestId`, taken from `retryRequestId`). A preview queues a request
+only when the category has no saved snapshot and no request; otherwise it
+returns the existing saved state. It spends shared allowance when the
+collector runs it, does not change interest, and is not added to scheduled
+refreshes. The handler never calls IG or spends allowance itself. Responses:
+
+| Status | Meaning |
+| --- | --- |
+| `200 OK` | The request was queued or an identical command was repeated. The body contains `state` (`Complete` or `NeverCollected`), `categoryCode`, `snapshotVersion`, `lastRetrievedAtUtc`, `appliedEnvironmentId`, `interested`, and `request`. |
+| `400 Bad Request` | Malformed category code, missing or empty environment ID, unknown intent, or a `failedRequestId` that does not match the intent. |
+| `404 Not Found` | The category is not in the saved catalogue. |
+| `409 Conflict` | The applied environment changed, or the targeted request is not eligible for retry; reload the saved status. |
+| `503 Service Unavailable` | The applied market-data environment is unavailable. |
+
+Viewers receive `403 Forbidden` for this route and for interest updates.
 
 `GET /api/platform/instrument-collection/status` returns the current safe
 collector state, applied broker environment, trading day, due slot/next

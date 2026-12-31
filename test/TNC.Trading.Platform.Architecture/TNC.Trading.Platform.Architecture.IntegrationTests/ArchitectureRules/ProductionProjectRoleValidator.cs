@@ -88,7 +88,7 @@ public sealed class ProductionProjectRoleValidator
     {
         var document = XDocument.Load(path);
         var projectReferences = document.Descendants("ProjectReference")
-            .Select(reference => Path.GetFileNameWithoutExtension(reference.Attribute("Include")?.Value ?? string.Empty))
+            .Select(reference => Path.GetFileNameWithoutExtension((reference.Attribute("Include")?.Value ?? string.Empty).Replace('\\', '/')))
             .Where(name => !string.IsNullOrWhiteSpace(name))
             .ToArray();
         var packageReferences = document.Descendants("PackageReference")

@@ -1,4 +1,5 @@
 using Aspire.Hosting;
+using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Testing;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
@@ -11,7 +12,8 @@ namespace TNC.Trading.Platform.TestShared.Authentication;
 /// </summary>
 public sealed class ManagedAppHostFixture : IAsyncLifetime
 {
-    private static readonly TimeSpan InitializationTimeout = TimeSpan.FromSeconds(90);
+    // Bounds a cold start of fresh SQL Server and Keycloak containers while other AppHost test projects start concurrently.
+    private static readonly TimeSpan InitializationTimeout = TimeSpan.FromMinutes(5);
     private readonly IReadOnlyDictionary<string, string?> configuration;
     private IDistributedApplicationTestingBuilder? builder;
     private DistributedApplication? application;
@@ -49,16 +51,25 @@ public sealed class ManagedAppHostFixture : IAsyncLifetime
 
         try
         {
-            builder = await DistributedApplicationTestingBuilder
-                .CreateAsync<Projects.TNC_Trading_Platform_AppHost>(
-                    configuration
-                        .Where(setting => setting.Value is not null)
-                        .Select(setting => $"--{setting.Key}={setting.Value}")
-                        .ToArray(),
-                    cancellationToken: token)
-                .ConfigureAwait(false);
-            application = await builder.BuildAsync(token).ConfigureAwait(false);
-            await application.StartAsync(token).ConfigureAwait(false);
+            using (await AppHostStartupLock.AcquireAsync(Projects.TNC_Trading_Platform_AppHost.ProjectPath, token).ConfigureAwait(false))
+            {
+                builder = await DistributedApplicationTestingBuilder
+                    .CreateAsync<Projects.TNC_Trading_Platform_AppHost>(
+                        configuration
+                            .Where(setting => setting.Value is not null)
+                            .Select(setting => $"--{setting.Key}={setting.Value}")
+                            .ToArray(),
+                        cancellationToken: token)
+                    .ConfigureAwait(false);
+                application = await builder.BuildAsync(token).ConfigureAwait(false);
+                await application.StartAsync(token).ConfigureAwait(false);
+
+                // StartAsync can return while Aspire's coordinated project build is still running; the project
+                // resources only leave their pre-launch states after that build completes.
+                await Task.WhenAll(
+                    WaitForResourceLaunchedAsync("api", token),
+                    WaitForResourceLaunchedAsync("web", token)).ConfigureAwait(false);
+            }
 
             await WaitForResourceHealthyAsync("keycloak", token).ConfigureAwait(false);
             await WaitForResourceHealthyAsync("api", token).ConfigureAwait(false);
@@ -79,6 +90,24 @@ public sealed class ManagedAppHostFixture : IAsyncLifetime
     public HttpClient CreateApiClient() => CreateHttpClient("api", "https");
 
     public HttpClient CreateWebClient() => CreateHttpClient("web", "https");
+
+    public async Task<SqlConnection> OpenDisposableDatabaseAsync(CancellationToken cancellationToken)
+    {
+        var host = application ?? throw new InvalidOperationException("The managed AppHost fixture has not been initialized.");
+        var connectionString = await host.GetConnectionStringAsync("platformdb", cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("The managed AppHost fixture did not expose the platformdb connection string.");
+        var connection = new SqlConnection(connectionString);
+        try
+        {
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
 
     public async Task ResetAccountPreferencesAsync(string sessionAccountId, CancellationToken cancellationToken = default)
     {
@@ -275,6 +304,13 @@ public sealed class ManagedAppHostFixture : IAsyncLifetime
             }).ConfigureAwait(false);
     }
 
+    private Task WaitForResourceLaunchedAsync(string resourceName, CancellationToken cancellationToken) =>
+        application?.ResourceNotifications.WaitForResourceAsync(
+            resourceName,
+            [KnownResourceStates.Running, KnownResourceStates.FailedToStart, KnownResourceStates.Exited, KnownResourceStates.Finished],
+            cancellationToken)
+        ?? throw new InvalidOperationException("The managed AppHost fixture has not been initialized.");
+
     private HttpClient CreateHttpClient(string resourceName, string? endpointName = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(resourceName);
@@ -290,29 +326,43 @@ public sealed class ManagedAppHostFixture : IAsyncLifetime
 
     private static async Task WaitForApiReadinessAsync(HttpClient httpClient, CancellationToken cancellationToken)
     {
-        while (!cancellationToken.IsCancellationRequested)
+        HttpStatusCode? lastStatusCode = null;
+        Exception? lastError = null;
+        try
         {
-            try
+            while (true)
             {
-                using var readinessResponse = await httpClient.GetAsync("/health/ready", cancellationToken).ConfigureAwait(false);
-                if (readinessResponse.StatusCode == HttpStatusCode.OK)
+                try
                 {
-                    return;
+                    using var readinessResponse = await httpClient.GetAsync("/health/ready", cancellationToken).ConfigureAwait(false);
+                    lastStatusCode = readinessResponse.StatusCode;
+                    lastError = null;
+                    if (lastStatusCode == HttpStatusCode.OK)
+                    {
+                        return;
+                    }
                 }
-            }
-            catch (HttpRequestException) when (!cancellationToken.IsCancellationRequested)
-            {
-            }
-            catch (IOException) when (!cancellationToken.IsCancellationRequested)
-            {
-            }
-            catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-            }
+                catch (HttpRequestException exception) when (!cancellationToken.IsCancellationRequested)
+                {
+                    lastError = exception;
+                }
+                catch (IOException exception) when (!cancellationToken.IsCancellationRequested)
+                {
+                    lastError = exception;
+                }
+                catch (TaskCanceledException exception) when (!cancellationToken.IsCancellationRequested)
+                {
+                    lastError = exception;
+                }
 
-            await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+            }
         }
-
-        throw new TimeoutException("The AppHost API did not become ready within the initialization timeout.");
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"The AppHost API did not become ready within the initialization timeout. Last HTTP status: {lastStatusCode?.ToString() ?? "none"}.",
+                lastError);
+        }
     }
 }

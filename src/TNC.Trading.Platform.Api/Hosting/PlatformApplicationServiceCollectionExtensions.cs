@@ -38,6 +38,7 @@ internal static class PlatformApplicationServiceCollectionExtensions
         services.AddScoped<MarketCategoryInstrumentCycleCoordinator>();
         services.AddScoped<IMarketCategoryInstrumentCycleCoordinator>(provider =>
             provider.GetRequiredService<MarketCategoryInstrumentCycleCoordinator>());
+        services.AddScoped<IMarketCategoryInstrumentRequestProcessor, MarketCategoryInstrumentRequestProcessor>();
         services.AddScoped<PlatformAuthenticationReconciler>();
         services.AddScoped<IPlatformAuthenticationReconciler>(serviceProvider =>
             serviceProvider.GetRequiredService<PlatformAuthenticationReconciler>());
@@ -57,6 +58,7 @@ internal static class PlatformApplicationServiceCollectionExtensions
         services.AddScoped<RefreshMarketCategoriesHandler>();
         services.AddScoped<RefreshMarketCategoriesManuallyHandler>();
         services.AddScoped<GetMarketCategoryInstrumentPageHandler>();
+        services.AddScoped<RequestMarketCategoryInstrumentCollectionHandler>();
         services.AddScoped<GetMarketCategoryInstrumentStatusHandler>();
         services.AddScoped<UpdateMarketCategoryInterestHandler>();
         services.AddScoped<GetAccountPreferencesHandler>();

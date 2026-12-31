@@ -17,8 +17,6 @@ internal sealed class IgMarketCategoryInstrumentsGateway(
     int pageSize = 150,
     TimeProvider? timeProvider = null) : IMarketCategoryInstrumentsGateway
 {
-    private const int MaximumPages = 100;
-    private const int MaximumResults = 15_000;
     private const decimal MaximumStoredDecimalMagnitude = 999_999_999_999_999_999m;
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
     private TimeProvider Clock => timeProvider ?? TimeProvider.System;
@@ -56,6 +54,14 @@ internal sealed class IgMarketCategoryInstrumentsGateway(
             if (!HasCredentials(credentials))
             {
                 return Failed(MarketCategoryInstrumentFailureCategory.UnsupportedEnvironment);
+            }
+
+            var freshCost = requestBudgetContext.RequestClaim?.DiscoveredPageCount is { } knownPages
+                ? Math.Max(2L, 1L + knownPages) : 2L;
+            if (await requestBudget.CheckFitAsync(environment, requestBudgetContext, freshCost, freshCost, collectionToken)
+                    .ConfigureAwait(false) is { } discoveryDenial)
+            {
+                return Failed(discoveryDenial);
             }
 
             var session = await CreateSessionAsync(credentials, environmentId, endpointProfile, baseAddress, environment, requestBudgetContext, collectionToken)
@@ -99,19 +105,17 @@ internal sealed class IgMarketCategoryInstrumentsGateway(
             }
 
             if (!IsValidMetadata(firstMetadata, 0)
-                || firstMetadata.TotalPages!.Value > MaximumPages
-                || firstMetadata.TotalResults!.Value > MaximumResults
-                || firstMetadata.TotalPages.Value != GetExpectedPageCount(firstMetadata.TotalResults.Value))
+                || firstMetadata.TotalPages is not { } totalPages
+                || firstMetadata.TotalResults is not { } totalResults
+                || totalPages != GetExpectedPageCount(totalResults))
             {
                 return Failed(MarketCategoryInstrumentFailureCategory.InvalidCollection);
             }
 
-            var totalPages = firstMetadata.TotalPages.Value;
-            var totalResults = firstMetadata.TotalResults.Value;
-            var instruments = new List<MarketCategoryInstrument>(totalResults);
+            var instruments = new List<MarketCategoryInstrument>();
             var epics = new HashSet<string>(StringComparer.Ordinal);
             var names = new HashSet<string>(StringComparer.Ordinal);
-            var fetchedPageNumbers = new List<int>(totalPages);
+            var fetchedPageNumbers = new List<int>();
 
             for (var pageNumber = 0; pageNumber < totalPages; pageNumber++)
             {
@@ -180,10 +184,27 @@ internal sealed class IgMarketCategoryInstrumentsGateway(
 
                     instruments.Add(instrument);
                 }
+
+                if (pageNumber != 0)
+                {
+                    continue;
+                }
+
+                if (!await requestBudget.RecordDiscoveredPageCountAsync(requestBudgetContext, totalPages, collectionToken)
+                        .ConfigureAwait(false))
+                {
+                    return Failed(MarketCategoryInstrumentFailureCategory.LeaseLost);
+                }
+
+                if (await requestBudget.CheckFitAsync(
+                            environment, requestBudgetContext, 1L + totalPages, totalPages - 1L, collectionToken)
+                        .ConfigureAwait(false) is { } collectionDenial)
+                {
+                    return Failed(collectionDenial);
+                }
             }
 
             if (fetchedPageNumbers.Count != totalPages
-                || fetchedPageNumbers.Distinct().Count() != totalPages
                 || instruments.Count != totalResults)
             {
                 return Failed(MarketCategoryInstrumentFailureCategory.IncompleteCollection);
@@ -255,7 +276,6 @@ internal sealed class IgMarketCategoryInstrumentsGateway(
         CancellationToken cancellationToken)
     {
         await throttle.WaitAsync(cancellationToken).ConfigureAwait(false);
-        await ReserveRequestAsync(environmentId, endpointProfile, baseAddress, environment, requestBudgetContext, cancellationToken).ConfigureAwait(false);
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(baseAddress, "session"));
         request.Headers.Add("X-IG-API-KEY", credentials.ApiKey);
         request.Headers.Add("Version", "2");
@@ -267,7 +287,9 @@ internal sealed class IgMarketCategoryInstrumentsGateway(
             encryptedPassword = false
         });
 
-        using var response = await httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var callDeadline = await AdmitCallAsync(environmentId, endpointProfile, baseAddress, environment,
+            requestBudgetContext, cancellationToken).ConfigureAwait(false);
+        using var response = await SendAdmittedAsync(request, callDeadline, environment, requestBudgetContext, cancellationToken).ConfigureAwait(false);
         await VerifyRequestStillValidAsync(
             environmentId, endpointProfile, baseAddress, environment, requestBudgetContext, cancellationToken)
             .ConfigureAwait(false);
@@ -300,7 +322,6 @@ internal sealed class IgMarketCategoryInstrumentsGateway(
         CancellationToken cancellationToken)
     {
         await throttle.WaitAsync(cancellationToken).ConfigureAwait(false);
-        await ReserveRequestAsync(environmentId, endpointProfile, baseAddress, environment, requestBudgetContext, cancellationToken).ConfigureAwait(false);
         var resource = $"categories/{Uri.EscapeDataString(categoryCode)}/instruments?pageNumber={pageNumber}&pageSize={pageSize}";
         using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(baseAddress, resource));
         request.Headers.Add("X-IG-API-KEY", apiKey);
@@ -309,7 +330,9 @@ internal sealed class IgMarketCategoryInstrumentsGateway(
         request.Headers.Add("Version", "1");
         request.Headers.Accept.ParseAdd("application/json; charset=UTF-8");
 
-        using var response = await httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var callDeadline = await AdmitCallAsync(environmentId, endpointProfile, baseAddress, environment,
+            requestBudgetContext, cancellationToken).ConfigureAwait(false);
+        using var response = await SendAdmittedAsync(request, callDeadline, environment, requestBudgetContext, cancellationToken).ConfigureAwait(false);
         await VerifyRequestStillValidAsync(
             environmentId, endpointProfile, baseAddress, environment, requestBudgetContext, cancellationToken)
             .ConfigureAwait(false);
@@ -332,7 +355,7 @@ internal sealed class IgMarketCategoryInstrumentsGateway(
         return new(body, false);
     }
 
-    private async Task ReserveRequestAsync(
+    private async Task<DateTimeOffset> AdmitCallAsync(
         Guid environmentId,
         string endpointProfile,
         Uri baseAddress,
@@ -351,9 +374,89 @@ internal sealed class IgMarketCategoryInstrumentsGateway(
             throw new ProviderRequestException(MarketCategoryInstrumentFailureCategory.UnsupportedEnvironment, retryable: false);
         }
 
-        if (!await requestBudget.TryReserveAsync(environment, requestBudgetContext, cancellationToken).ConfigureAwait(false))
+        var admission = await requestBudget.AdmitInstrumentCallAsync(environment, requestBudgetContext, cancellationToken)
+            .ConfigureAwait(false);
+        if (admission.DeadlineUtc is not { } expiresAtUtc)
         {
-            throw new ProviderRequestException(MarketCategoryInstrumentFailureCategory.AllowanceExceeded, retryable: false);
+            throw new ProviderRequestException(admission.Denial ?? MarketCategoryInstrumentFailureCategory.LeaseLost, retryable: false);
+        }
+
+        return expiresAtUtc;
+    }
+
+    private async Task<HttpResponseMessage> SendAdmittedAsync(HttpRequestMessage request,
+        DateTimeOffset expiresAtUtc, BrokerEnvironmentKind environment, MarketCategoryInstrumentRequestBudgetContext context,
+        CancellationToken cancellationToken)
+    {
+        var deadlineFailure = expiresAtUtc == context.ScheduleWindowEndUtc || expiresAtUtc == context.CallDeadlineUtc
+            ? MarketCategoryInstrumentFailureCategory.ScheduleClosed : MarketCategoryInstrumentFailureCategory.LeaseLost;
+        var remaining = expiresAtUtc - Clock.GetUtcNow();
+        if (remaining <= TimeSpan.Zero)
+        {
+            throw new ProviderRequestException(deadlineFailure, retryable: false);
+        }
+
+        // Durable admissions are short; the unbounded value is only for legacy/test budget adapters.
+        using var call = expiresAtUtc == DateTimeOffset.MaxValue
+            ? new CancellationTokenSource()
+            : new CancellationTokenSource(remaining, Clock);
+        using var ownershipLost = new CancellationTokenSource();
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(call.Token, cancellationToken, ownershipLost.Token);
+        using var watchStop = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
+        var watch = context.CategoryCode is not null && expiresAtUtc != DateTimeOffset.MaxValue
+            ? WatchAdmissionAsync(environment, context, ownershipLost, watchStop.Token) : Task.CompletedTask;
+        try
+        {
+            linked.Token.ThrowIfCancellationRequested();
+            var response = await httpClient.SendAsync(request, linked.Token).ConfigureAwait(false);
+            if (linked.IsCancellationRequested || Clock.GetUtcNow() >= expiresAtUtc)
+            {
+                response.Dispose();
+                linked.Token.ThrowIfCancellationRequested();
+                throw new ProviderRequestException(deadlineFailure, retryable: false);
+            }
+
+            return response;
+        }
+        catch (OperationCanceledException) when (call.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new ProviderRequestException(deadlineFailure, retryable: false);
+        }
+        catch (OperationCanceledException) when (ownershipLost.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new ProviderRequestException(MarketCategoryInstrumentFailureCategory.LeaseLost, retryable: false);
+        }
+        finally
+        {
+            // The watcher is the only database user during HTTP and must finish before the
+            // gateway checks the response or tries to reserve the next call on the same scope.
+            await watchStop.CancelAsync().ConfigureAwait(false);
+            await watch.ConfigureAwait(false);
+        }
+    }
+
+    private async Task WatchAdmissionAsync(BrokerEnvironmentKind environment, MarketCategoryInstrumentRequestBudgetContext context,
+        CancellationTokenSource ownershipLost, CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(3), Clock, cancellationToken).ConfigureAwait(false);
+                if (!await requestBudget.IsExecutionContextStillActiveAsync(environment, context, cancellationToken).ConfigureAwait(false))
+                {
+                    await ownershipLost.CancelAsync().ConfigureAwait(false);
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch
+        {
+            // If ownership cannot be verified, stop the call; already reserved usage is retained.
+            await ownershipLost.CancelAsync().ConfigureAwait(false);
         }
     }
 
@@ -469,6 +572,8 @@ internal sealed class IgMarketCategoryInstrumentsGateway(
         !string.IsNullOrWhiteSpace(categoryCode)
         && categoryCode.Length <= 128
         && context is not null
+        && (context.CategoryCode is null || string.Equals(context.CategoryCode, categoryCode, StringComparison.Ordinal))
+        && (context.RequestClaim is null || string.Equals(context.RequestClaim.CategoryCode, categoryCode, StringComparison.Ordinal))
         && context.TradingDay != default
         && context.ScheduledSlot >= 0
         && context.LeaseOwner != Guid.Empty
@@ -517,16 +622,16 @@ internal sealed class IgMarketCategoryInstrumentsGateway(
     }
 
     private int GetExpectedPageCount(int totalResults) =>
-        Math.Max(1, (int)Math.Ceiling(totalResults / (double)pageSize));
+        (int)Math.Max(1L, (totalResults + (long)pageSize - 1) / pageSize);
 
     private int GetExpectedInstrumentCount(int totalResults, int pageNumber) =>
-        Math.Min(pageSize, Math.Max(0, totalResults - pageNumber * pageSize));
+        (int)Math.Min(pageSize, Math.Max(0L, totalResults - (long)pageNumber * pageSize));
 
     private static ProviderRequestException CreateProviderException(HttpStatusCode statusCode) =>
         statusCode switch
         {
             HttpStatusCode.RequestTimeout => new(MarketCategoryInstrumentFailureCategory.Timeout, retryable: true),
-            HttpStatusCode.TooManyRequests => new(MarketCategoryInstrumentFailureCategory.RateLimited, retryable: false),
+            HttpStatusCode.TooManyRequests => new(MarketCategoryInstrumentFailureCategory.RateLimited, retryable: true),
             HttpStatusCode.Unauthorized => new(MarketCategoryInstrumentFailureCategory.Unauthorized, retryable: false),
             >= HttpStatusCode.InternalServerError => new(MarketCategoryInstrumentFailureCategory.Unavailable, retryable: true),
             _ => new(MarketCategoryInstrumentFailureCategory.Rejected, retryable: false)

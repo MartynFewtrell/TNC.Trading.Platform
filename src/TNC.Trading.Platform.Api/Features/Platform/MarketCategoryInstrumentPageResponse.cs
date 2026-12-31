@@ -7,4 +7,7 @@ internal sealed record MarketCategoryInstrumentPageResponse(
     long? SnapshotVersion,
     DateTimeOffset? LastRetrievedAtUtc,
     IReadOnlyList<MarketCategoryInstrumentResponse> Instruments,
-    string? NextCursor);
+    string? NextCursor,
+    Guid? AppliedEnvironmentId = null,
+    bool Interested = false,
+    MarketCategorySavedRequestResponse? Request = null);

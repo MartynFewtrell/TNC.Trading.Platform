@@ -50,6 +50,7 @@ internal sealed class PlatformDbContext(DbContextOptions<PlatformDbContext> opti
     internal DbSet<MarketCategoryInstrumentCatalogStateEntity> MarketCategoryInstrumentCatalogStates => Set<MarketCategoryInstrumentCatalogStateEntity>();
     internal DbSet<MarketCategoryInstrumentEntity> MarketCategoryInstruments => Set<MarketCategoryInstrumentEntity>();
     internal DbSet<MarketCategoryInstrumentCollectionRunEntity> MarketCategoryInstrumentCollectionRuns => Set<MarketCategoryInstrumentCollectionRunEntity>();
+    internal DbSet<MarketCategoryInstrumentCollectionRequestEntity> MarketCategoryInstrumentCollectionRequests => Set<MarketCategoryInstrumentCollectionRequestEntity>();
     internal DbSet<MarketCategoryInstrumentObservationEntity> MarketCategoryInstrumentObservations => Set<MarketCategoryInstrumentObservationEntity>();
 
     internal DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
@@ -438,6 +439,29 @@ internal sealed class PlatformDbContext(DbContextOptions<PlatformDbContext> opti
             });
         });
 
+        modelBuilder.Entity<MarketCategoryInstrumentCollectionRequestEntity>(entity =>
+        {
+            entity.HasKey(item => item.RequestId);
+            entity.HasAlternateKey(item => new { item.BrokerEnvironmentId, item.CategoryCode, item.RequestId });
+            entity.HasOne<BrokerEnvironmentEntity>().WithMany().HasForeignKey(item => item.BrokerEnvironmentId).OnDelete(DeleteBehavior.Restrict);
+            entity.Property(item => item.CategoryCode).HasMaxLength(128).IsRequired();
+            entity.Property(item => item.Source).HasConversion<string>().HasMaxLength(24).IsRequired();
+            entity.Property(item => item.State).HasConversion<string>().HasMaxLength(24).IsRequired();
+            entity.Property(item => item.RequestedBy).HasMaxLength(256);
+            entity.Property(item => item.SafeReason).HasMaxLength(128);
+            entity.HasIndex(item => new { item.BrokerEnvironmentId, item.CategoryCode })
+                .IsUnique().HasFilter("[State] IN (N'Queued', N'Running', N'WaitingForWindow', N'WaitingForAllowance')");
+            entity.ToTable("MarketCategoryInstrumentCollectionRequests", table =>
+            {
+                table.HasCheckConstraint("CK_MCInstrumentRequests_State", "[State] IN (N'Queued', N'Running', N'WaitingForWindow', N'WaitingForAllowance', N'Failed', N'Succeeded', N'Removed')");
+                table.HasCheckConstraint("CK_MCInstrumentRequests_Source", "[Source] IN (N'Interest', N'Preview', N'Reconciliation', N'Retry')");
+                table.HasCheckConstraint("CK_MCInstrumentRequests_Counts", "[LeaseFence] >= 0 AND [AttemptCount] >= 0 AND [TransientFailureCount] BETWEEN 0 AND [AttemptCount] AND ([DiscoveredPageCount] IS NULL OR [DiscoveredPageCount] > 0)");
+                table.HasCheckConstraint("CK_MCInstrumentRequests_Lease", "([State] = N'Running' AND [LeaseOwner] IS NOT NULL AND [LeaseExpiresAtUtc] IS NOT NULL) OR ([State] <> N'Running' AND [LeaseOwner] IS NULL AND [LeaseExpiresAtUtc] IS NULL)");
+                table.HasCheckConstraint("CK_MCInstrumentRequests_Removal", "[CatalogueRemovedAtUtc] IS NULL OR [State] IN (N'Removed', N'Failed', N'Succeeded')");
+                table.HasCheckConstraint("CK_MCInstrumentRequests_Result", "([State] = N'Succeeded' AND [ResultCollectionId] IS NOT NULL) OR ([State] <> N'Succeeded' AND [ResultCollectionId] IS NULL)");
+            });
+        });
+
         modelBuilder.Entity<MarketCategoryInstrumentCollectionRunEntity>(entity =>
         {
             entity.HasKey(item => item.CollectionId);
@@ -445,9 +469,17 @@ internal sealed class PlatformDbContext(DbContextOptions<PlatformDbContext> opti
             entity.Property(item => item.EndpointProfile).HasMaxLength(128).IsRequired();
             entity.Property(item => item.CategoryCode).HasMaxLength(128).IsRequired();
             entity.Property(item => item.QualityStatus).HasMaxLength(64).IsRequired();
+            entity.Property(item => item.TriggerSource).HasMaxLength(24).HasDefaultValue("Scheduled").IsRequired();
+            entity.HasOne<MarketCategoryInstrumentCollectionRequestEntity>().WithMany()
+                .HasForeignKey(item => new { item.BrokerEnvironmentId, item.CategoryCode, item.CollectionRequestId })
+                .HasPrincipalKey(item => new { item.BrokerEnvironmentId, item.CategoryCode, item.RequestId })
+                .OnDelete(DeleteBehavior.Restrict);
             entity.HasIndex(item => new { item.BrokerEnvironmentId, item.CategoryCode, item.TradingDay, item.ScheduledSlot })
                 .IsUnique()
-                .HasFilter("[IsComplete] = 1");
+                .HasFilter("[IsComplete] = 1 AND [TriggerSource] = N'Scheduled'");
+            entity.HasIndex(item => item.CollectionRequestId)
+                .IsUnique()
+                .HasFilter("[IsComplete] = 1 AND [CollectionRequestId] IS NOT NULL");
             entity.HasIndex(item => new { item.BrokerEnvironmentId, item.CategoryCode, item.RetrievedAtUtc });
             entity.HasIndex(item => new { item.BrokerEnvironmentId, item.CategoryCode, item.SnapshotVersion });
             entity.HasMany(item => item.Observations).WithOne(item => item.Collection)
@@ -462,6 +494,8 @@ internal sealed class PlatformDbContext(DbContextOptions<PlatformDbContext> opti
                 table.HasCheckConstraint("CK_MarketCategoryInstrumentCollectionRuns_Frequency", "[EffectiveUpdatesPerDay] BETWEEN 1 AND 4");
                 table.HasCheckConstraint("CK_MarketCategoryInstrumentCollectionRuns_SnapshotVersion", "[SnapshotVersion] > 0");
                 table.HasCheckConstraint("CK_MarketCategoryInstrumentCollectionRuns_CategoryRevision", "[CategorySnapshotRevision] >= 0");
+                table.HasCheckConstraint("CK_MarketCategoryInstrumentCollectionRuns_Trigger",
+                    "([TriggerSource] = N'Scheduled' AND [CollectionRequestId] IS NULL) OR ([TriggerSource] = N'OnDemand' AND [CollectionRequestId] IS NOT NULL)");
             });
         });
 

@@ -16,6 +16,11 @@ internal sealed class EfMarketCategorySnapshotStore(
     public async Task<MarketCategorySnapshot?> GetAsync(CancellationToken cancellationToken)
     {
         var brokerEnvironmentId = await ResolveBrokerEnvironmentIdAsync(cancellationToken).ConfigureAwait(false);
+        return await GetAsync(brokerEnvironmentId, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<MarketCategorySnapshot?> GetAsync(Guid brokerEnvironmentId, CancellationToken cancellationToken)
+    {
         var state = await dbContext.MarketCategoryCatalogStates.AsNoTracking()
             .SingleOrDefaultAsync(item => item.BrokerEnvironmentId == brokerEnvironmentId, cancellationToken)
             .ConfigureAwait(false);
@@ -109,6 +114,8 @@ internal sealed class EfMarketCategorySnapshotStore(
         var removedCodes = existingCodes.Except(requestedCategories.Keys, StringComparer.Ordinal).ToArray();
         if (removedCodes.Length > 0)
         {
+            await EfMarketCategoryInstrumentCollectionRequestStore.RetireCategoriesAsync(
+                dbContext, brokerEnvironmentId, removedCodes, nowUtc, cancellationToken).ConfigureAwait(false);
             var removedInstrumentRows = await dbContext.MarketCategoryInstruments
                 .Where(item => item.BrokerEnvironmentId == brokerEnvironmentId && removedCodes.Contains(item.CategoryCode))
                 .ToListAsync(cancellationToken).ConfigureAwait(false);

@@ -17,4 +17,5 @@ internal sealed record MarketCategoryInstrumentRunProvenance(
     MarketCategoryInstrumentDataQualityEvidence DataQualityEvidence,
     Guid LeaseOwner,
     long LeaseFence,
-    DateTimeOffset? ScheduleWindowEndUtc = null);
+    DateTimeOffset? ScheduleWindowEndUtc = null,
+    MarketCategoryInstrumentRequestBudgetContext? Admission = null);

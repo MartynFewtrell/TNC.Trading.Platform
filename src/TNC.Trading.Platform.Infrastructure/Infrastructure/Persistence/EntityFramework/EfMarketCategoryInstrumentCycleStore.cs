@@ -108,6 +108,31 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
             lease.BrokerEnvironment, lease.TradingDay, lease.ScheduledSlot, categoryCode, lease.Owner, lease.Fence,
             nowUtc, cancellationToken, lease.WindowEndUtc);
 
+    public Task<MarketCategoryInstrumentCategoryAdmission> AdmitCategoryAsync(
+        MarketCategoryInstrumentCycleLease lease, string categoryCode, long catalogueRevision,
+        DateTimeOffset nowUtc, CancellationToken cancellationToken) =>
+        ReserveCategoryCoreAsync(lease.BrokerEnvironment, lease.TradingDay, lease.ScheduledSlot, categoryCode,
+            lease.Owner, lease.Fence, nowUtc, cancellationToken, lease.WindowEndUtc, catalogueRevision);
+
+    public async Task<bool> HasCompletedPrerequisiteAsync(MarketCategoryInstrumentCycleLease lease, CancellationToken cancellationToken)
+    {
+        var id = await ResolveEnvironmentIdAsync(lease.BrokerEnvironment, cancellationToken).ConfigureAwait(false);
+        return await dbContext.InstrumentCollectionCycleStates.AsNoTracking().AnyAsync(item =>
+            item.BrokerEnvironmentId == id && item.TradingDay == lease.TradingDay && item.ScheduledSlot == lease.ScheduledSlot
+            && item.LeaseOwner == lease.Owner && item.LeaseFence == lease.Fence && item.CategoryPrerequisite == "Succeeded",
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    // Both durable claim types are checked under the environment catalogue/queue lock.
+    internal static IQueryable<string> LiveScheduledCategories(PlatformDbContext db, Guid id, DateTimeOffset now) =>
+        from attempt in db.InstrumentCollectionCategoryAttempts
+        join cycle in db.InstrumentCollectionCycleStates
+            on new { attempt.BrokerEnvironmentId, attempt.TradingDay, attempt.ScheduledSlot }
+            equals new { cycle.BrokerEnvironmentId, cycle.TradingDay, cycle.ScheduledSlot }
+        where attempt.BrokerEnvironmentId == id && attempt.State == "Running" && attempt.LeaseFence == cycle.LeaseFence
+            && cycle.Outcome == "Running" && cycle.LeaseOwner != null && cycle.LeaseExpiresAtUtc > now
+        select attempt.CategoryCode;
+
     public Task<bool> CompleteCategoryPrerequisiteAsync(
         MarketCategoryInstrumentCycleLease lease,
         DateTimeOffset nowUtc,
@@ -134,16 +159,11 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
         CancellationToken cancellationToken)
     {
         var environmentId = await ResolveEnvironmentIdAsync(lease.BrokerEnvironment, cancellationToken).ConfigureAwait(false);
-        var allowance = await dbContext.InstrumentCollectionSettings.AsNoTracking()
-            .Where(item => item.BrokerEnvironmentId == environmentId)
-            .Select(item => item.ApprovedNonTradingDailyRequestAllowance)
-            .SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
-        var used = await dbContext.InstrumentCollectionCycleStates.AsNoTracking()
-            .Where(item => item.BrokerEnvironmentId == environmentId && item.TradingDay == lease.TradingDay)
-            .SumAsync(item => (int?)item.UsedRequestBudget, cancellationToken).ConfigureAwait(false) ?? 0;
+        var allowance = await ReadBudgetCapacityAsync(environmentId, cancellationToken).ConfigureAwait(false);
+        var used = await ReadBudgetUsageAsync(environmentId, lease.TradingDay, cancellationToken).ConfigureAwait(false);
         var current = await FindCycleAsync(environmentId, lease.TradingDay, lease.ScheduledSlot, cancellationToken).ConfigureAwait(false);
         return allowance is > 0
-            && (long)used < allowance.Value
+            && used < allowance.Value
             && OwnsLiveLease(current, lease.Owner, lease.Fence, Clock.GetUtcNow().ToUniversalTime())
             && Clock.GetUtcNow().ToUniversalTime() < lease.WindowEndUtc;
     }
@@ -241,7 +261,7 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
 
         state.LeaseFence = checked(state.LeaseFence + 1);
         state.LeaseOwner = leaseOwner;
-        state.LeaseExpiresAtUtc = nowUtc.Add(leaseDuration);
+        state.LeaseExpiresAtUtc = BoundExpiry(nowUtc.Add(leaseDuration), windowEndUtc);
         state.Outcome = "Running";
         await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         await VerifyAppliedAsync(environmentId, environment, cancellationToken).ConfigureAwait(false);
@@ -268,13 +288,21 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
         var environmentId = await ResolveEnvironmentIdAsync(environment, cancellationToken).ConfigureAwait(false);
         await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken).ConfigureAwait(false);
         await AcquireCycleLockAsync(environmentId, tradingDay, scheduledSlot, cancellationToken).ConfigureAwait(false);
+        if (timeProvider is not null && windowEndUtc is not null)
+        {
+            nowUtc = Clock.GetUtcNow().ToUniversalTime();
+            if (nowUtc >= windowEndUtc)
+            {
+                return false;
+            }
+        }
         var state = await FindCycleAsync(environmentId, tradingDay, scheduledSlot, cancellationToken).ConfigureAwait(false);
         if (!OwnsLiveLease(state, leaseOwner, leaseFence, nowUtc))
         {
             return false;
         }
 
-        state!.LeaseExpiresAtUtc = nowUtc.Add(leaseDuration);
+        state!.LeaseExpiresAtUtc = BoundExpiry(nowUtc.Add(leaseDuration), windowEndUtc);
         await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         await VerifyAppliedAsync(environmentId, environment, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -319,6 +347,14 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
     }
 
     internal async Task<bool> TryReserveCategoryAttemptAsync(
+        BrokerEnvironmentKind environment, DateOnly tradingDay, int scheduledSlot, string categoryCode,
+        Guid leaseOwner, long leaseFence, DateTimeOffset nowUtc, CancellationToken cancellationToken,
+        DateTimeOffset? windowEndUtc = null) =>
+        (await ReserveCategoryCoreAsync(environment, tradingDay, scheduledSlot, categoryCode, leaseOwner, leaseFence,
+            nowUtc, cancellationToken, windowEndUtc, null).ConfigureAwait(false)).Kind
+        == MarketCategoryInstrumentCategoryAdmissionKind.Acquired;
+
+    private async Task<MarketCategoryInstrumentCategoryAdmission> ReserveCategoryCoreAsync(
         BrokerEnvironmentKind environment,
         DateOnly tradingDay,
         int scheduledSlot,
@@ -327,29 +363,50 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
         long leaseFence,
         DateTimeOffset nowUtc,
         CancellationToken cancellationToken,
-        DateTimeOffset? windowEndUtc = null)
+        DateTimeOffset? windowEndUtc,
+        long? catalogueRevision)
     {
         if (windowEndUtc is { } windowEnd && nowUtc >= windowEnd)
         {
-            return false;
+            return new(MarketCategoryInstrumentCategoryAdmissionKind.Unavailable);
         }
 
         ValidateCategoryCode(categoryCode);
         var environmentId = await ResolveEnvironmentIdAsync(environment, cancellationToken).ConfigureAwait(false);
         await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken).ConfigureAwait(false);
+        await AcquireCoordinationLockAsync(environmentId, cancellationToken).ConfigureAwait(false);
         await AcquireCycleLockAsync(environmentId, tradingDay, scheduledSlot, cancellationToken).ConfigureAwait(false);
-        var cycle = await FindCycleAsync(environmentId, tradingDay, scheduledSlot, cancellationToken).ConfigureAwait(false);
-        if (!OwnsLiveLease(cycle, leaseOwner, leaseFence, nowUtc) || cycle!.CategoryPrerequisite != "Succeeded")
+        if (catalogueRevision is not null)
         {
-            return false;
+            nowUtc = Clock.GetUtcNow().ToUniversalTime();
+        }
+        var cycle = await FindCycleAsync(environmentId, tradingDay, scheduledSlot, cancellationToken).ConfigureAwait(false);
+        if (!OwnsLiveLease(cycle, leaseOwner, leaseFence, nowUtc) || cycle!.CategoryPrerequisite != "Succeeded"
+            || nowUtc >= windowEndUtc
+            || catalogueRevision is { } revision && !await HasCurrentCatalogueAsync(environmentId, categoryCode, revision, cancellationToken).ConfigureAwait(false))
+        {
+            return new(MarketCategoryInstrumentCategoryAdmissionKind.Unavailable);
         }
 
-        var attempt = await dbContext.InstrumentCollectionCategoryAttempts.SingleOrDefaultAsync(
-            item => item.BrokerEnvironmentId == environmentId
-                && item.TradingDay == tradingDay
-                && item.ScheduledSlot == scheduledSlot
-                && item.CategoryCode == categoryCode,
-            cancellationToken).ConfigureAwait(false);
+        if (catalogueRevision is not null && await dbContext.MarketCategoryInstrumentCatalogStates.AnyAsync(state =>
+                state.BrokerEnvironmentId == environmentId && state.CategoryCode == categoryCode
+                && dbContext.MarketCategoryInstrumentCollectionRuns.Any(run => run.CollectionId == state.CollectionId
+                    && run.IsComplete && run.TradingDay == tradingDay && run.ScheduledSlot == scheduledSlot),
+                cancellationToken).ConfigureAwait(false))
+        {
+            return new(MarketCategoryInstrumentCategoryAdmissionKind.Covered);
+        }
+
+        if (await EfMarketCategoryInstrumentCollectionRequestStore.ActiveRequests(dbContext, environmentId).AnyAsync(item =>
+                item.CategoryCode == categoryCode && item.State == MarketCategoryInstrumentRequestState.Running
+                && item.LeaseExpiresAtUtc > nowUtc, cancellationToken).ConfigureAwait(false)
+            || await LiveScheduledCategories(dbContext, environmentId, nowUtc).ContainsAsync(categoryCode, cancellationToken).ConfigureAwait(false))
+        {
+            return new(MarketCategoryInstrumentCategoryAdmissionKind.Contended);
+        }
+
+        var attempt = await FindCategoryAttemptAsync(dbContext, environmentId, tradingDay, scheduledSlot, categoryCode, cancellationToken)
+            .ConfigureAwait(false);
         if (attempt is null)
         {
             attempt = new InstrumentCollectionCategoryAttemptEntity
@@ -364,9 +421,10 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
 
         if (attempt.State == "Succeeded"
             || (attempt.State == "Running" && attempt.LeaseFence == leaseFence)
+            || (catalogueRevision is not null && attempt.State == "Failed" && attempt.LeaseFence != leaseFence)
             || attempt.Attempts >= MaximumAttempts)
         {
-            return false;
+            return new(MarketCategoryInstrumentCategoryAdmissionKind.Unavailable);
         }
 
         attempt.Attempts++;
@@ -377,7 +435,189 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
         await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         await VerifyAppliedAsync(environmentId, environment, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return true;
+        return new(MarketCategoryInstrumentCategoryAdmissionKind.Acquired, attempt.Attempts, environmentId);
+    }
+
+    internal async Task<MarketCategoryInstrumentFailureCategory?> CheckDailyRequestBudgetFitAsync(
+        BrokerEnvironmentKind environment,
+        DateOnly tradingDay,
+        long freshAttemptCost,
+        long remainingAttemptCost,
+        CancellationToken cancellationToken)
+    {
+        var environmentId = await ResolveEnvironmentIdAsync(environment, cancellationToken).ConfigureAwait(false);
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken).ConfigureAwait(false);
+        await MarketCategoryInstrumentSqlLock.AcquireAsync(
+            dbContext, GetBudgetLockResource(environmentId, tradingDay), "Shared", cancellationToken).ConfigureAwait(false);
+        var capacity = await ReadBudgetCapacityAsync(environmentId, cancellationToken).ConfigureAwait(false);
+        var usedToday = await ReadBudgetUsageAsync(environmentId, tradingDay, cancellationToken).ConfigureAwait(false);
+        await VerifyAppliedAsync(environmentId, environment, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+        if (capacity is null)
+        {
+            return MarketCategoryInstrumentFailureCategory.AllowanceUnavailable;
+        }
+
+        if (capacity <= 0)
+        {
+            return MarketCategoryInstrumentFailureCategory.AllowanceZero;
+        }
+
+        if (freshAttemptCost > capacity.Value)
+        {
+            return MarketCategoryInstrumentFailureCategory.AllowanceTooSmall;
+        }
+
+        return remainingAttemptCost > Math.Max(0L, capacity.Value - usedToday)
+            ? MarketCategoryInstrumentFailureCategory.AllowanceExceeded
+            : null;
+    }
+
+    internal async Task<MarketCategoryInstrumentCallAdmission> CheckInstrumentCallAsync(
+        BrokerEnvironmentKind environment, MarketCategoryInstrumentRequestBudgetContext admission,
+        IMarketCategoryInstrumentScheduleGuard guard, bool charge, CancellationToken token)
+    {
+        MarketCategoryInstrumentCallAdmission Inactive() =>
+            new(null, admission.ScheduleCancellationToken.IsCancellationRequested
+                || admission.ScheduleWindowEndUtc <= Clock.GetUtcNow()
+                || admission.CallDeadlineUtc <= Clock.GetUtcNow()
+                ? MarketCategoryInstrumentFailureCategory.ScheduleClosed
+                : MarketCategoryInstrumentFailureCategory.LeaseLost);
+        MarketCategoryInstrumentCallAdmission Closed() => new(null, MarketCategoryInstrumentFailureCategory.ScheduleClosed);
+        if (admission.CategoryCode is not { } code || admission.CategorySnapshotRevision is not { } revision
+            || admission.ScheduleWindowEndUtc is not { } windowEnd || admission.IsManualOperation)
+        {
+            return Inactive();
+        }
+
+        var id = await ResolveEnvironmentIdAsync(environment, token).ConfigureAwait(false);
+        var request = admission.RequestClaim;
+        if ((request?.BrokerEnvironmentId ?? admission.BrokerEnvironmentId) != id
+            || request is not null && (request.Environment != environment || request.CategoryCode != code
+                || request.CategorySnapshotRevision != revision || request.Owner != admission.LeaseOwner || request.Fence != admission.LeaseFence))
+        {
+            return new(null, MarketCategoryInstrumentFailureCategory.UnsupportedEnvironment);
+        }
+
+        // Lock order: catalogue/queue, daily allowance, then slot. No transaction escapes this method.
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.Serializable, token).ConfigureAwait(false);
+        await AcquireCoordinationLockAsync(id, token).ConfigureAwait(false);
+        if (charge)
+        {
+            await MarketCategoryInstrumentSqlLock.AcquireAsync(dbContext, GetBudgetLockResource(id, admission.TradingDay),
+                "Exclusive", token).ConfigureAwait(false);
+        }
+
+        if (await guard.GetActiveSlotAsync(environment, admission, token).ConfigureAwait(false) is not { } slot)
+        {
+            return Closed();
+        }
+
+        await AcquireCycleLockAsync(id, admission.TradingDay, slot, token).ConfigureAwait(false);
+        var deadline = BoundExpiry(windowEnd, admission.CallDeadlineUtc);
+        var now = Clock.GetUtcNow().ToUniversalTime();
+        if (now >= deadline || admission.ScheduleCancellationToken.IsCancellationRequested)
+        {
+            return Closed();
+        }
+
+        var cycle = await FindCycleAsync(id, admission.TradingDay, slot, token).ConfigureAwait(false);
+        DateTimeOffset expiry;
+        if (request is not null)
+        {
+            var validUntil = await EfMarketCategoryInstrumentCollectionRequestStore.CurrentCatalogueClaim(dbContext, request, now)
+                .Select(item => item.LeaseExpiresAtUtc).SingleOrDefaultAsync(token).ConfigureAwait(false);
+            if (validUntil is not { } currentExpiry)
+            {
+                return Inactive();
+            }
+
+            expiry = charge ? BoundExpiry(now.AddMinutes(2), deadline) : BoundExpiry(currentExpiry, deadline);
+        }
+        else
+        {
+            if (slot != admission.ScheduledSlot || admission.CategoryAttempt is not { } attemptNumber
+                || !OwnsLiveLease(cycle, admission.LeaseOwner, admission.LeaseFence, now) || cycle!.Outcome != "Running"
+                || cycle.CategoryPrerequisite != "Succeeded" || cycle.ScheduleRevision != admission.ScheduleRevision
+                || !await HasCurrentCatalogueAsync(id, code, revision, token).ConfigureAwait(false)
+                || !await dbContext.InstrumentCollectionCategoryAttempts.AnyAsync(item => item.BrokerEnvironmentId == id
+                    && item.TradingDay == admission.TradingDay && item.ScheduledSlot == slot && item.CategoryCode == code
+                    && item.LeaseFence == admission.LeaseFence && item.Attempts == attemptNumber && item.State == "Running", token).ConfigureAwait(false))
+            {
+                return Inactive();
+            }
+
+            expiry = charge ? BoundExpiry(now.AddMinutes(2), deadline) : BoundExpiry(cycle.LeaseExpiresAtUtc!.Value, deadline);
+        }
+
+        await EfMarketCategoryInstrumentEnvironmentResolver.VerifyAppliedAtCommitAsync(
+            dbContext, contextResolver, id, environment, admission.AppliedEndpointProfile, token).ConfigureAwait(false);
+        if (!charge)
+        {
+            return Clock.GetUtcNow().ToUniversalTime() < expiry ? new(expiry, null) : Inactive();
+        }
+
+        var capacity = await ReadBudgetCapacityAsync(id, token).ConfigureAwait(false);
+        if (capacity is null or <= 0)
+        {
+            return new(null, capacity is null ? MarketCategoryInstrumentFailureCategory.AllowanceUnavailable
+                : MarketCategoryInstrumentFailureCategory.AllowanceZero);
+        }
+        if (await ReadBudgetUsageAsync(id, admission.TradingDay, token).ConfigureAwait(false) >= capacity.Value)
+        {
+            return new(null, MarketCategoryInstrumentFailureCategory.AllowanceExceeded);
+        }
+
+        var renewAt = Clock.GetUtcNow().ToUniversalTime();
+        if (renewAt >= expiry || (request is null && cycle!.LeaseExpiresAtUtc <= renewAt))
+        {
+            return Inactive();
+        }
+
+        // The call stops at the window boundary; the current request owner can still record its
+        // outcome afterwards, but cannot make another call or publish outside the guarded window.
+        if (request is not null && await EfMarketCategoryInstrumentCollectionRequestStore.CurrentCatalogueClaim(dbContext, request, renewAt)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.LeaseExpiresAtUtc, now.AddMinutes(2)), token).ConfigureAwait(false) != 1)
+        {
+            return Inactive();
+        }
+
+        if (cycle is null)
+        {
+            cycle = new()
+            {
+                BrokerEnvironmentId = id,
+                TradingDay = admission.TradingDay,
+                ScheduledSlot = slot,
+                ScheduleRevision = admission.ScheduleRevision
+            };
+            dbContext.InstrumentCollectionCycleStates.Add(cycle);
+        }
+        if (request is null)
+        {
+            cycle.LeaseExpiresAtUtc = expiry;
+        }
+
+        cycle.UsedRequestBudget = checked(cycle.UsedRequestBudget + 1);
+        try
+        {
+            await dbContext.SaveChangesAsync(token).ConfigureAwait(false);
+            if (await guard.GetActiveSlotAsync(environment, admission, token).ConfigureAwait(false) is null
+                || Clock.GetUtcNow().ToUniversalTime() >= expiry)
+            {
+                dbContext.ChangeTracker.Clear();
+                return Inactive();
+            }
+
+            await transaction.CommitAsync(token).ConfigureAwait(false);
+            return new(expiry, null);
+        }
+        catch
+        {
+            dbContext.ChangeTracker.Clear();
+            throw;
+        }
     }
 
     internal async Task<bool> TryConsumeRequestBudgetAsync(
@@ -400,10 +640,8 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
         await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken).ConfigureAwait(false);
         await MarketCategoryInstrumentSqlLock.AcquireAsync(
             dbContext, GetBudgetLockResource(environmentId, tradingDay), "Exclusive", cancellationToken).ConfigureAwait(false);
-        var dailyRequestAllowance = await dbContext.InstrumentCollectionSettings
-            .Where(item => item.BrokerEnvironmentId == environmentId)
-            .Select(item => item.ApprovedNonTradingDailyRequestAllowance)
-            .SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        await AcquireCycleLockAsync(environmentId, tradingDay, scheduledSlot, cancellationToken).ConfigureAwait(false);
+        var dailyRequestAllowance = await ReadBudgetCapacityAsync(environmentId, cancellationToken).ConfigureAwait(false);
         if (dailyRequestAllowance is null or <= 0)
         {
             return false;
@@ -415,10 +653,8 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
             return false;
         }
 
-        var usedToday = await dbContext.InstrumentCollectionCycleStates
-            .Where(item => item.BrokerEnvironmentId == environmentId && item.TradingDay == tradingDay)
-            .SumAsync(item => (int?)item.UsedRequestBudget, cancellationToken).ConfigureAwait(false) ?? 0;
-        if ((long)usedToday + requestCount > dailyRequestAllowance.Value)
+        var usedToday = await ReadBudgetUsageAsync(environmentId, tradingDay, cancellationToken).ConfigureAwait(false);
+        if (usedToday + requestCount > dailyRequestAllowance.Value)
         {
             return false;
         }
@@ -454,19 +690,15 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
         await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken).ConfigureAwait(false);
         await MarketCategoryInstrumentSqlLock.AcquireAsync(
             dbContext, GetBudgetLockResource(environmentId, tradingDay), "Exclusive", cancellationToken).ConfigureAwait(false);
-        var dailyRequestAllowance = await dbContext.InstrumentCollectionSettings
-            .Where(item => item.BrokerEnvironmentId == environmentId)
-            .Select(item => item.ApprovedNonTradingDailyRequestAllowance)
-            .SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        await AcquireCycleLockAsync(environmentId, tradingDay, scheduledSlot, cancellationToken).ConfigureAwait(false);
+        var dailyRequestAllowance = await ReadBudgetCapacityAsync(environmentId, cancellationToken).ConfigureAwait(false);
         if (dailyRequestAllowance is null or <= 0)
         {
             return false;
         }
 
-        var usedToday = await dbContext.InstrumentCollectionCycleStates
-            .Where(item => item.BrokerEnvironmentId == environmentId && item.TradingDay == tradingDay)
-            .SumAsync(item => (int?)item.UsedRequestBudget, cancellationToken).ConfigureAwait(false) ?? 0;
-        if ((long)usedToday + requestCount > dailyRequestAllowance.Value)
+        var usedToday = await ReadBudgetUsageAsync(environmentId, tradingDay, cancellationToken).ConfigureAwait(false);
+        if (usedToday + requestCount > dailyRequestAllowance.Value)
         {
             return false;
         }
@@ -562,12 +794,8 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
         await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken).ConfigureAwait(false);
         await AcquireCycleLockAsync(environmentId, tradingDay, scheduledSlot, cancellationToken).ConfigureAwait(false);
         var cycle = await FindCycleAsync(environmentId, tradingDay, scheduledSlot, cancellationToken).ConfigureAwait(false);
-        var attempt = await dbContext.InstrumentCollectionCategoryAttempts.SingleOrDefaultAsync(
-            item => item.BrokerEnvironmentId == environmentId
-                && item.TradingDay == tradingDay
-                && item.ScheduledSlot == scheduledSlot
-                && item.CategoryCode == categoryCode,
-            cancellationToken).ConfigureAwait(false);
+        var attempt = await FindCategoryAttemptAsync(dbContext, environmentId, tradingDay, scheduledSlot, categoryCode, cancellationToken)
+            .ConfigureAwait(false);
         if (!OwnsLiveLease(cycle, leaseOwner, leaseFence, nowUtc)
             || attempt is null
             || attempt.State != "Running"
@@ -595,7 +823,7 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
         string outcome,
         CancellationToken cancellationToken)
     {
-        if (outcome is not ("Completed" or "Skipped" or "Failed" or "Idle"))
+        if (outcome is not ("Completed" or "Skipped" or "Failed" or "Idle" or "Pending"))
         {
             throw new ArgumentOutOfRangeException(nameof(outcome));
         }
@@ -615,6 +843,7 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
                     item => item.BrokerEnvironmentId == environmentId
                         && item.TradingDay == tradingDay
                         && item.ScheduledSlot == scheduledSlot
+                        && item.LeaseFence == leaseFence
                         && item.State == "Running",
                     cancellationToken).ConfigureAwait(false)))
         {
@@ -634,6 +863,16 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
         MarketCategoryInstrumentSqlLock.AcquireAsync(
             dbContext, GetCycleLockResource(environmentId, tradingDay, scheduledSlot), "Exclusive", cancellationToken);
 
+    private Task AcquireCoordinationLockAsync(Guid environmentId, CancellationToken cancellationToken) =>
+        MarketCategoryInstrumentSqlLock.AcquireAsync(dbContext, $"MarketCategoryInstruments/{environmentId:N}", "Exclusive", cancellationToken);
+
+    private Task<bool> HasCurrentCatalogueAsync(Guid id, string code, long revision, CancellationToken token) =>
+        dbContext.MarketCategoryCatalogStates.AnyAsync(catalogue => catalogue.BrokerEnvironmentId == id && catalogue.Revision == revision
+            && dbContext.MarketCategories.Any(category => category.BrokerEnvironmentId == id && category.Code == code), token);
+
+    private static DateTimeOffset BoundExpiry(DateTimeOffset expiry, DateTimeOffset? deadline) =>
+        deadline is { } end && end < expiry ? end : expiry;
+
     private Task VerifyAppliedAsync(Guid environmentId, BrokerEnvironmentKind environment, CancellationToken cancellationToken) =>
         EfMarketCategoryInstrumentEnvironmentResolver.VerifyAppliedAtCommitAsync(
             dbContext, contextResolver, environmentId, environment, null, cancellationToken);
@@ -644,14 +883,49 @@ internal sealed class EfMarketCategoryInstrumentCycleStore(
     private static string GetBudgetLockResource(Guid environmentId, DateOnly tradingDay) =>
         $"InstrumentBudget/{environmentId:N}/{tradingDay:yyyyMMdd}";
 
-    private Task<InstrumentCollectionCycleStateEntity?> FindCycleAsync(
+    private Task<int?> ReadBudgetCapacityAsync(Guid environmentId, CancellationToken cancellationToken) =>
+        dbContext.InstrumentCollectionSettings
+            .Where(item => item.BrokerEnvironmentId == environmentId)
+            .Select(item => item.ApprovedNonTradingDailyRequestAllowance)
+            .SingleOrDefaultAsync(cancellationToken);
+
+    private async Task<long> ReadBudgetUsageAsync(Guid environmentId, DateOnly tradingDay, CancellationToken cancellationToken) =>
+        await dbContext.InstrumentCollectionCycleStates
+            .Where(item => item.BrokerEnvironmentId == environmentId && item.TradingDay == tradingDay)
+            .SumAsync(item => (long?)item.UsedRequestBudget, cancellationToken).ConfigureAwait(false) ?? 0L;
+
+    internal static async Task<InstrumentCollectionCategoryAttemptEntity?> FindCategoryAttemptAsync(
+        PlatformDbContext dbContext, Guid id, DateOnly day, int slot, string code, CancellationToken token)
+    {
+        var local = dbContext.InstrumentCollectionCategoryAttempts.Local.SingleOrDefault(item =>
+            item.BrokerEnvironmentId == id && item.TradingDay == day && item.ScheduledSlot == slot && item.CategoryCode == code);
+        if (local is not null)
+        {
+            dbContext.Entry(local).State = EntityState.Detached;
+        }
+
+        return await dbContext.InstrumentCollectionCategoryAttempts.SingleOrDefaultAsync(item =>
+            item.BrokerEnvironmentId == id && item.TradingDay == day && item.ScheduledSlot == slot && item.CategoryCode == code,
+            token).ConfigureAwait(false);
+    }
+
+    private async Task<InstrumentCollectionCycleStateEntity?> FindCycleAsync(
         Guid environmentId,
         DateOnly tradingDay,
         int scheduledSlot,
-        CancellationToken cancellationToken) =>
-        dbContext.InstrumentCollectionCycleStates.SingleOrDefaultAsync(
+        CancellationToken cancellationToken)
+    {
+        var local = dbContext.InstrumentCollectionCycleStates.Local.SingleOrDefault(item =>
+            item.BrokerEnvironmentId == environmentId && item.TradingDay == tradingDay && item.ScheduledSlot == scheduledSlot);
+        if (local is not null)
+        {
+            dbContext.Entry(local).State = EntityState.Detached;
+        }
+
+        return await dbContext.InstrumentCollectionCycleStates.SingleOrDefaultAsync(
             item => item.BrokerEnvironmentId == environmentId && item.TradingDay == tradingDay && item.ScheduledSlot == scheduledSlot,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+    }
 
     private Task<Guid> ResolveEnvironmentIdAsync(BrokerEnvironmentKind environment, CancellationToken cancellationToken) =>
         EfMarketCategoryInstrumentEnvironmentResolver.ResolveAppliedIdAsync(dbContext, contextResolver, environment, cancellationToken);

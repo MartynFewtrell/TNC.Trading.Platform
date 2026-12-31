@@ -25,7 +25,8 @@ public sealed class ProjectGraphLoader
                 .Descendants("ProjectReference")
                 .Select(reference => reference.Attribute("Include")?.Value)
                 .Where(reference => !string.IsNullOrWhiteSpace(reference))
-                .Select(reference => ProjectGraph.NormalizePath(Path.Combine(Path.GetDirectoryName(projectPath)!, reference!)))
+                .Select(reference => ProjectGraph.NormalizePath(
+                    Path.Combine(Path.GetDirectoryName(projectPath)!, reference!.Replace('\\', '/'))))
                 .ToArray();
 
             return new ProjectNode(projectPath, references);
