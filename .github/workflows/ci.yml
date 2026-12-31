@@ -202,7 +202,7 @@ jobs:
           docker events --filter type=network --filter type=container --format '{{.TimeNano}} {{.Type}} {{.Action}} {{.Actor.ID}}' > artifacts/test-results/solution-summary/docker-events.log 2>&1 &
           docker_monitor=$!
           trap 'kill "$network_monitor" "$docker_monitor" 2>/dev/null || true; wait "$network_monitor" "$docker_monitor" 2>/dev/null || true' EXIT
-          dotnet test TNC.Trading.Platform.slnx --configuration Release --no-restore --results-directory artifacts/test-results/solution-summary --logger trx
+          dotnet test TNC.Trading.Platform.slnx -m:1 --configuration Release --no-restore --results-directory artifacts/test-results/solution-summary --logger trx
       - name: Upload summary TRX
         if: always()
         uses: actions/upload-artifact@v4

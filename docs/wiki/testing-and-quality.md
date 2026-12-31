@@ -390,6 +390,10 @@ Plain xUnit owns state, policy, mapping, and other in-process behavior. bUnit ow
 
 CI runs restore/build, fast project tests, Docker-backed Aspire and service integration tests, and browser/real-Keycloak tests as separate ordered stages. Every project command writes a TRX result under `artifacts/test-results/<stage>/<project>`. TRX files are uploaded for every result, while fixture logs, resource status, endpoint metadata, SQL diagnostics, and Playwright traces, screenshots, and videos are uploaded only on failure. Diagnostic output must be sanitized and must not contain credentials or unredacted connection strings. Fixture-owned diagnostics belong under `TEST_ARTIFACTS_DIRECTORY`.
 
+The final solution-summary job runs all projects with `-m:1` to avoid concurrent
+container network changes interrupting Chromium navigation. Use the concurrent
+validation commands above separately when checking fixture isolation.
+
 Focused manual validation still complements the automated suite for the refreshed shared shell, theme switching, remembered browser preference, header presentation, and narrower-width layout behavior.
 
 ## Coverage map
