@@ -133,9 +133,9 @@ integration test require the `dotnet-ef` tool. Install it once, or update an
 existing installation to match the Infrastructure EF Core version:
 
 ```powershell
-dotnet tool install --global dotnet-ef --version 10.0.15
+dotnet tool install --global dotnet-ef --version 10.0.16
 # If already installed:
-dotnet tool update --global dotnet-ef --version 10.0.15
+dotnet tool update --global dotnet-ef --version 10.0.16
 ```
 
 CI installs this tool separately in the integration and solution-summary jobs;

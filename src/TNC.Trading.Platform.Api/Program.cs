@@ -12,6 +12,9 @@ using TNC.Trading.Platform.Infrastructure.DependencyInjection;
 using TNC.Trading.Platform.Infrastructure.Startup;
 using TNC.Trading.Platform.Infrastructure.Time;
 
+AppContext.SetSwitch("Switch.Microsoft.Data.SqlClient.UseManagedNetworking", true);
+AppContext.SetSwitch("Switch.Microsoft.Data.SqlClient.UseManagedNetworkingOnWindows", true);
+
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddOptions<PlatformEnvironmentOptions>()

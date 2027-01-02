@@ -3,6 +3,7 @@ using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Testing;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using System.Net;
 
 namespace TNC.Trading.Platform.TestShared.Authentication;
@@ -12,6 +13,12 @@ namespace TNC.Trading.Platform.TestShared.Authentication;
 /// </summary>
 public sealed class ManagedAppHostFixture : IAsyncLifetime
 {
+    static ManagedAppHostFixture()
+    {
+        AppContext.SetSwitch("Switch.Microsoft.Data.SqlClient.UseManagedNetworking", true);
+        AppContext.SetSwitch("Switch.Microsoft.Data.SqlClient.UseManagedNetworkingOnWindows", true);
+    }
+
     // Bounds a cold start of fresh SQL Server and Keycloak containers while other AppHost test projects start concurrently.
     private static readonly TimeSpan InitializationTimeout = TimeSpan.FromMinutes(5);
     private readonly IReadOnlyDictionary<string, string?> configuration;
@@ -46,6 +53,7 @@ public sealed class ManagedAppHostFixture : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
+        ConfigureRepositoryLocalDotnet();
         using var timeout = new CancellationTokenSource(InitializationTimeout);
         var token = timeout.Token;
 
@@ -80,10 +88,17 @@ public sealed class ManagedAppHostFixture : IAsyncLifetime
             using var apiReadinessClient = CreateApiClient();
             await WaitForApiReadinessAsync(apiReadinessClient, token).ConfigureAwait(false);
         }
-        catch
+        catch (Exception startupException)
         {
+            if (application is not null)
+            {
+                startupException.Data["AspireResourceStates"] = GetResourceStateDiagnostics(application);
+                startupException.Data["AspireApiLogs"] = await GetResourceLogDiagnosticsAsync(application, "api").ConfigureAwait(false);
+                startupException.Data["AspireKeycloakLogs"] = await GetResourceLogDiagnosticsAsync(application, "keycloak").ConfigureAwait(false);
+            }
+
             await DisposeAsync().ConfigureAwait(false);
-            throw;
+            throw new InvalidOperationException("Managed AppHost fixture failed to start; see AspireResourceStates and AspireApiLogs for resource diagnostics.", startupException);
         }
     }
 
@@ -310,6 +325,79 @@ public sealed class ManagedAppHostFixture : IAsyncLifetime
             [KnownResourceStates.Running, KnownResourceStates.FailedToStart, KnownResourceStates.Exited, KnownResourceStates.Finished],
             cancellationToken)
         ?? throw new InvalidOperationException("The managed AppHost fixture has not been initialized.");
+
+    private static void ConfigureRepositoryLocalDotnet()
+    {
+        var repositoryRoot = FindRepositoryRoot();
+        if (repositoryRoot is null)
+        {
+            return;
+        }
+
+        var dotnetDirectory = Path.Combine(repositoryRoot, "dotnet");
+        var dotnetHost = Path.Combine(dotnetDirectory, "dotnet.exe");
+        if (!File.Exists(dotnetHost))
+        {
+            return;
+        }
+
+        Environment.SetEnvironmentVariable("DOTNET_ROOT", dotnetDirectory);
+        Environment.SetEnvironmentVariable("DOTNET_HOST_PATH", dotnetHost);
+        Environment.SetEnvironmentVariable("DOTNET_MULTILEVEL_LOOKUP", "0");
+        var existingPath = Environment.GetEnvironmentVariable("PATH");
+        Environment.SetEnvironmentVariable("PATH", dotnetDirectory + ";" + (existingPath ?? string.Empty));
+    }
+
+    private static string? FindRepositoryRoot()
+    {
+        var directory = new DirectoryInfo(Directory.GetCurrentDirectory());
+        while (directory is not null)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "global.json")))
+            {
+                return directory.FullName;
+            }
+
+            directory = directory.Parent;
+        }
+
+        return null;
+    }
+
+    private static string GetResourceStateDiagnostics(DistributedApplication application)
+    {
+        var names = new[] { "sql", "platformdb", "mailpit", "keycloak", "api", "web" };
+        var diagnostics = names
+            .Select(name => application.ResourceNotifications.TryGetCurrentState(name, out var resourceEvent)
+                ? $"{name}={resourceEvent.Snapshot.State?.Text ?? "Unknown"}"
+                : $"{name}=Unavailable")
+            .ToArray();
+        return string.Join(", ", diagnostics);
+    }
+
+    private static async Task<string> GetResourceLogDiagnosticsAsync(DistributedApplication application, string resourceName)
+    {
+        var logger = application.Services.GetRequiredService<ResourceLoggerService>();
+        var lines = new List<string>();
+        await foreach (var batch in logger.GetAllAsync(resourceName).ConfigureAwait(false))
+        {
+            foreach (var logLine in batch)
+            {
+                lines.Add(logLine.Content);
+                if (lines.Count == 40)
+                {
+                    break;
+                }
+            }
+
+            if (lines.Count == 40)
+            {
+                break;
+            }
+        }
+
+        return lines.Count == 0 ? "No logs available." : string.Join(Environment.NewLine, lines);
+    }
 
     private HttpClient CreateHttpClient(string resourceName, string? endpointName = null)
     {

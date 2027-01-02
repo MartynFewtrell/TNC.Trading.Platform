@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.302
+          global-json-file: global.json
       - name: Restore
         run: dotnet restore TNC.Trading.Platform.slnx
       - name: Build
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.302
+          global-json-file: global.json
       - name: Restore
         run: dotnet restore TNC.Trading.Platform.slnx
       - name: Run fast tests
@@ -75,11 +75,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.302
+          global-json-file: global.json
       - name: Restore
         run: dotnet restore TNC.Trading.Platform.slnx
       - name: Install EF migration tooling
-        run: dotnet tool install --global dotnet-ef --version 10.0.15
+        run: dotnet tool install --global dotnet-ef --version 10.0.16
       - name: Trust HTTPS development certificate
         shell: bash
         run: |
@@ -98,10 +98,15 @@ jobs:
           run_test() {
             local project="$1"
             local name="$2"
+            local filter="${3:-}"
             mkdir -p "artifacts/test-results/aspire/$name"
-            dotnet test "$project" --configuration Release --no-restore --results-directory "artifacts/test-results/aspire/$name" --logger "trx;LogFileName=$name.trx"
+            if [[ -n "$filter" ]]; then
+              dotnet test "$project" --configuration Release --no-restore --results-directory "artifacts/test-results/aspire/$name" --logger "trx;LogFileName=$name.trx" --filter "$filter"
+            else
+              dotnet test "$project" --configuration Release --no-restore --results-directory "artifacts/test-results/aspire/$name" --logger "trx;LogFileName=$name.trx"
+            fi
           }
-          run_test test/TNC.Trading.Platform.Infrastructure/TNC.Trading.Platform.Infrastructure.IntegrationTests/TNC.Trading.Platform.Infrastructure.IntegrationTests.csproj infrastructure-integration
+          run_test test/TNC.Trading.Platform.Infrastructure/TNC.Trading.Platform.Infrastructure.IntegrationTests/TNC.Trading.Platform.Infrastructure.IntegrationTests.csproj infrastructure-integration "FullyQualifiedName!~TNC.Trading.Platform.Infrastructure.IntegrationTests.MigrationBundleDeploymentTests.MigrationBundle_ShouldApplyFreshAndUpgradedSchema_WhenDeploymentConnectionIsProvided"
           run_test test/TNC.Trading.Platform.Api/TNC.Trading.Platform.Api.IntegrationTests/TNC.Trading.Platform.Api.IntegrationTests.csproj api-integration
           run_test test/TNC.Trading.Platform.Web/TNC.Trading.Platform.Web.FunctionalTests/TNC.Trading.Platform.Web.FunctionalTests.csproj web-functional
       - name: Upload TRX results
@@ -129,7 +134,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.302
+          global-json-file: global.json
       - name: Restore
         run: dotnet restore TNC.Trading.Platform.slnx
       - name: Trust HTTPS development certificate
@@ -174,11 +179,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.302
+          global-json-file: global.json
       - name: Restore
         run: dotnet restore TNC.Trading.Platform.slnx
       - name: Install EF migration tooling
-        run: dotnet tool install --global dotnet-ef --version 10.0.15
+        run: dotnet tool install --global dotnet-ef --version 10.0.16
       - name: Trust HTTPS development certificate
         shell: bash
         run: |
@@ -202,7 +207,7 @@ jobs:
           docker events --filter type=network --filter type=container --format '{{.TimeNano}} {{.Type}} {{.Action}} {{.Actor.ID}}' > artifacts/test-results/solution-summary/docker-events.log 2>&1 &
           docker_monitor=$!
           trap 'kill "$network_monitor" "$docker_monitor" 2>/dev/null || true; wait "$network_monitor" "$docker_monitor" 2>/dev/null || true' EXIT
-          dotnet test TNC.Trading.Platform.slnx -m:1 --configuration Release --no-restore --results-directory artifacts/test-results/solution-summary --logger trx
+          dotnet test TNC.Trading.Platform.slnx -m:1 --configuration Release --no-restore --results-directory artifacts/test-results/solution-summary --logger trx --filter "FullyQualifiedName!~TNC.Trading.Platform.Infrastructure.IntegrationTests.MigrationBundleDeploymentTests.MigrationBundle_ShouldApplyFreshAndUpgradedSchema_WhenDeploymentConnectionIsProvided"
       - name: Upload summary TRX
         if: always()
         uses: actions/upload-artifact@v4

@@ -1,6 +1,7 @@
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using DotNet.Testcontainers.Builders;
 using Testcontainers.MsSql;
 using TNC.Trading.Platform.Infrastructure.Persistence.EntityFramework;
 
@@ -9,8 +10,19 @@ namespace TNC.Trading.Platform.Infrastructure.IntegrationTests;
 public sealed class SqlServerDatabaseFixture : IAsyncLifetime
 {
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(45);
+
+    static SqlServerDatabaseFixture()
+    {
+        AppContext.SetSwitch("Switch.Microsoft.Data.SqlClient.UseManagedNetworking", true);
+        AppContext.SetSwitch("Switch.Microsoft.Data.SqlClient.UseManagedNetworkingOnWindows", true);
+    }
+
     private readonly MsSqlContainer sqlServer = new MsSqlBuilder("mcr.microsoft.com/mssql/server:2022-latest")
         .WithPassword("TncTradingPlatform!Integration1")
+        .WithWaitStrategy(
+            Wait.ForUnixContainer()
+                .UntilMessageIsLogged("Password policy update was successful")
+                .UntilMessageIsLogged("SQL Server is now ready for client connections"))
         .Build();
     private string databaseName = string.Empty;
     private string masterConnectionString = string.Empty;
@@ -32,7 +44,7 @@ public sealed class SqlServerDatabaseFixture : IAsyncLifetime
             masterConnectionString = connectionBuilder.ConnectionString;
 
             await using var connection = new SqlConnection(masterConnectionString);
-            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await OpenConnectionWithRetryAsync(connection, cancellationToken).ConfigureAwait(false);
             await using var command = connection.CreateCommand();
             command.CommandText = $"CREATE DATABASE [{databaseName}]";
             command.CommandTimeout = (int)OperationTimeout.TotalSeconds;
@@ -43,6 +55,24 @@ public sealed class SqlServerDatabaseFixture : IAsyncLifetime
             var logs = await sqlServer.GetLogsAsync().ConfigureAwait(false);
             throw new InvalidOperationException($"Owned SQL Server fixture failed to initialize.\nSTDOUT:\n{logs.Stdout}\nSTDERR:\n{logs.Stderr}", exception);
         }
+    }
+
+    private static async Task OpenConnectionWithRetryAsync(SqlConnection connection, CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; attempt <= 10; attempt++)
+        {
+            try
+            {
+                await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (SqlException) when (attempt < 10)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
     }
 
     internal PlatformDbContext CreateDbContext(params IInterceptor[] interceptors)
