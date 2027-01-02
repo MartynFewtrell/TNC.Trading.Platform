@@ -34,4 +34,11 @@
     <Compile Include="..\..\Shared\Authentication\KeycloakReadinessPolicy.cs" Link="Shared\Authentication\KeycloakReadinessPolicy.cs" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="..\..\..\src\TNC.Trading.Platform.AppHost\Realms\**\*">
+      <Link>Realms\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
 </Project>

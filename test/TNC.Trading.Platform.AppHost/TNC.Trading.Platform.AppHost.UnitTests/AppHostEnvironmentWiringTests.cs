@@ -206,7 +206,7 @@ public sealed class AppHostEnvironmentWiringTests
     }
 
     /// <summary>
-    /// Verifies that <see cref="AppHostEnvironmentWiring.ConfigureApiProject(Aspire.Hosting.ApplicationModel.IResourceBuilder{DotnetProjectResource}, AppHostInfrastructure, AppHostSettings)"/>
+    /// Verifies that <see cref="AppHostEnvironmentWiring.ConfigureApiProject(IResourceBuilder{ProjectResource}, AppHostInfrastructure, AppHostSettings)"/>
     /// applies the required API authentication, Mailpit SMTP, and ACS transport values.
     /// </summary>
     /// <remarks>
@@ -248,7 +248,7 @@ public sealed class AppHostEnvironmentWiringTests
     }
 
     /// <summary>
-    /// Verifies that <see cref="AppHostEnvironmentWiring.ConfigureWebProject(Aspire.Hosting.ApplicationModel.IResourceBuilder{DotnetProjectResource})"/>
+    /// Verifies that <see cref="AppHostEnvironmentWiring.ConfigureWebProject(IResourceBuilder{ProjectResource})"/>
     /// applies the required Web authentication configuration.
     /// </summary>
     /// <remarks>
@@ -282,7 +282,7 @@ public sealed class AppHostEnvironmentWiringTests
     }
 
     /// <summary>
-    /// Verifies that <see cref="AppHostEnvironmentWiring.ConfigureAuthenticationProvider(Aspire.Hosting.ApplicationModel.IResourceBuilder{DotnetProjectResource}, Aspire.Hosting.ApplicationModel.IResourceBuilder{DotnetProjectResource}, Aspire.Hosting.ApplicationModel.IResourceBuilder{IResourceWithEndpoints}, AppHostSettings)"/>
+    /// Verifies that <see cref="AppHostEnvironmentWiring.ConfigureAuthenticationProvider(IResourceBuilder{ProjectResource}, IResourceBuilder{ProjectResource}, IResourceBuilder{IResourceWithEndpoints}, AppHostSettings)"/>
     /// keeps the default runtime Keycloak-backed while scoping the synthetic override to the API project.
     /// </summary>
     /// <remarks>
@@ -308,10 +308,8 @@ public sealed class AppHostEnvironmentWiringTests
                 AcsSenderAddress: null,
                 AcsConnectionString: null));
 
-#pragma warning disable ASPIREDOTNETPROJECT001
         var syntheticApiProject = builder.AddDotnetProject("api-test-override", AppHostProjectRegistration.ApiProjectPath);
         var syntheticWebProject = builder.AddDotnetProject("web-test-override", AppHostProjectRegistration.WebProjectPath);
-#pragma warning restore ASPIREDOTNETPROJECT001
 
         AppHostEnvironmentWiring.ConfigureAuthenticationProvider(
             syntheticApiProject,

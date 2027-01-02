@@ -28,7 +28,7 @@ else
     <section class="panel" data-testid="account-details-panel">
         <dl class="platform-key-value-grid account-details-retrieval"><dt>Retrieved at</dt><dd>@retrieval.RetrievedAtUtc.ToLocalTime().ToString("g")</dd><dt>Trading day</dt><dd>@retrieval.TradingDay</dd><dt>Trigger</dt><dd>@retrieval.TriggerSource</dd></dl>
         <div class="account-details-tabs">
-        <RadzenTabs @bind-SelectedIndex="selectedIndex" Change="OnTabChanged" AriaLabel="Account types">
+        <RadzenTabs @key="retrieval.RetrievalId" @bind-SelectedIndex="selectedIndex" Change="OnTabChanged" AriaLabel="Account types">
             <Tabs>
                 @foreach (var group in accountTypeGroups)
                 {

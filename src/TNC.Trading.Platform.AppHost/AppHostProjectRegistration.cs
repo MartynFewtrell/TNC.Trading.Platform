@@ -19,7 +19,6 @@ internal static class AppHostProjectRegistration
             ? "/health/ready"
             : "/" + configuredReadinessPath.TrimStart('/');
 
-#pragma warning disable ASPIREDOTNETPROJECT001
         var apiProject = builder.AddDotnetProject("api", ApiProjectPath)
             .WithEnvironment("Health__Path__Readiness", readinessPath)
             .WithHttpHealthCheck(readinessPath, endpointName: "http")
@@ -30,7 +29,6 @@ internal static class AppHostProjectRegistration
             })
             .WithAnnotation(new ResourceUrlsCallbackAnnotation(context =>
                 context.Urls.RemoveAll(url => url.Endpoint?.EndpointName == "http")));
-#pragma warning restore ASPIREDOTNETPROJECT001
 
         apiProject = apiProject
             .WithReference(infrastructure.PlatformDatabase)
@@ -49,7 +47,6 @@ internal static class AppHostProjectRegistration
         ArgumentNullException.ThrowIfNull(apiProject);
         ArgumentNullException.ThrowIfNull(infrastructure);
 
-#pragma warning disable ASPIREDOTNETPROJECT001
         var webProject = builder.AddDotnetProject("web", WebProjectPath)
             .WithReference(apiProject)
             .WithReference(infrastructure.PlatformDatabase)
@@ -61,7 +58,6 @@ internal static class AppHostProjectRegistration
             })
             .WithAnnotation(new ResourceUrlsCallbackAnnotation(context =>
                 context.Urls.RemoveAll(url => url.Endpoint?.EndpointName == "http")));
-#pragma warning restore ASPIREDOTNETPROJECT001
 
         return webProject;
     }

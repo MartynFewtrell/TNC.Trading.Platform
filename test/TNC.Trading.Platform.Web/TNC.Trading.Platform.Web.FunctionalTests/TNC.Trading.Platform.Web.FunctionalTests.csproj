@@ -37,4 +37,11 @@
     <Folder Include="002-environment-and-auth-foundation\" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="..\..\..\src\TNC.Trading.Platform.AppHost\Realms\**\*">
+      <Link>Realms\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
 </Project>

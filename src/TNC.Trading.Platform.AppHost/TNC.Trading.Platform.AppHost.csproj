@@ -5,8 +5,8 @@
     <PackageReference Include="Aspire.Hosting.Dotnet" />
     <PackageReference Include="Aspire.Hosting.Keycloak" />
     <PackageReference Include="Aspire.Hosting.SqlServer" />
-    <ProjectReference Include="..\TNC.Trading.Platform.Api\TNC.Trading.Platform.Api.csproj" ReferenceOutputAssembly="false" />
-    <ProjectReference Include="..\TNC.Trading.Platform.Web\TNC.Trading.Platform.Web.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\TNC.Trading.Platform.Api\TNC.Trading.Platform.Api.csproj" ReferenceOutputAssembly="false" IsAspireProjectResource="true" />
+    <ProjectReference Include="..\TNC.Trading.Platform.Web\TNC.Trading.Platform.Web.csproj" ReferenceOutputAssembly="false" IsAspireProjectResource="true" />
   </ItemGroup>
 
   <PropertyGroup>

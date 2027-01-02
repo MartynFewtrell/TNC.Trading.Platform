@@ -113,7 +113,11 @@ public sealed class AccountDetailsTests
         var cut = context.Render<AccountDetails>();
         cut.WaitForAssertion(() => cut.FindAll("[role='tab']").Single(tab => tab.TextContent.Trim() == "SpreadBet").Click());
         cut.Find("button.platform-button").Click();
-        cut.WaitForAssertion(() => Assert.Contains("Refreshed Spreadbet", cut.Find("[data-testid='account-details-panel']").TextContent, StringComparison.Ordinal));
+        cut.WaitForAssertion(() =>
+        {
+            Assert.Equal(2, context.ApiHandler.CallCount);
+            Assert.Contains("Refreshed Spreadbet", cut.Find("[data-testid='account-details-panel']").TextContent, StringComparison.Ordinal);
+        });
     }
 
     /// <summary>Trace: FR account history. Verifies selected Account type survives older and newer retrieval navigation.</summary>
